@@ -53,6 +53,8 @@ jobs:
 
       - name: Smoke test (system test fast tier, dev build, dummy worker)
         shell: bash
+        env:
+          LTXAG_SYSTEST_CI: "1"  # no GPU, little RAM: sanity only; the maintainers run the rest
         run: scripts/maintainer_test.sh --dev --work "$RUNNER_TEMP/systest" --out "$RUNNER_TEMP"
 
       # Same package, named so it cannot be mistaken for the release of the same version.

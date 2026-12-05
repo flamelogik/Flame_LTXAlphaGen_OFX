@@ -370,6 +370,9 @@ struct Ctx {
   std::unique_ptr<Host> host;
   bool dev = false;     // the bundle has the Prototype page (LTXAG_DEV_BUILD)
   bool mac = false;
+  // CI sanity run (LTXAG_SYSTEST_CI=1): a GitHub runner has no GPU and little RAM, so cases that depend on
+  // what a real machine already uses are left to the maintainers' run (decision 77).
+  bool ci = std::getenv("LTXAG_SYSTEST_CI") != nullptr;
   std::string binary;   // the .ofx inside the bundle
 
   double jobTimeout() const { return opt.jobTimeout > 0 ? opt.jobTimeout : opt.tier == "full" ? 3600 : 180; }
@@ -1122,14 +1125,8 @@ struct EnvVar {
   ~EnvVar() { unsetenv(name.c_str()); }
 };
 
-// Memory this process really uses, so the "free right now" cases hold on a machine where nothing else
-// does (a CI runner): the simulated RAM counts what the rest of the system really uses.
-struct Ballast {
-  std::vector<char> b;
-  explicit Ballast(size_t gb) : b(gb << 30, 1) {}
-};
-
 void testMemoryTiers(Ctx& c) {
+  if (c.ci) note("CI: the RAM and Auto-pick cases that depend on real machine usage are left to the maintainers' run");
   c.readyConfig();
   Scene sc{1280, 720, 40, AlphaMode::Opaque};
   size_t mark = 0;
@@ -1244,11 +1241,10 @@ void testMemoryTiers(Ctx& c) {
           "16 GB RAM, Balanced node: need vs total, then 'Try setting Memory to Auto': " + e);
     CHECK(!contains(in->persistent, "not enough memory"), "the refusal: no footer (the popup says it)");
   }
-  {
+  if (!c.ci) {
     // Balanced on a 44 GB machine: the need (~42 GB) is below the total but above what is free (the rest of
     // the system keeps its memory): refused too, no question; it says to close other applications.
     EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "44");
-    Ballast use(4);
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
     const std::string log = logSince(mark);
@@ -1305,18 +1301,14 @@ void testMemoryTiers(Ctx& c) {
           "Disk + GPU: one line each, the question last: " + q);
     CHECK(j.state == "none", "No: no job");
   }
-  {
+  if (!c.ci) {
     // Auto on a 10 GB card with 64 GB RAM: Fast and Balanced don't fit, Low Memory does.
     EnvVar v("LTXAG_SIM_VRAM_GB", "10"), r("LTXAG_SIM_RAM_GB", "64");
     in->setInt("memoryTier", 0);
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
     const std::string log = logSince(mark);
-    // Without a real GPU nothing else uses the simulated card, and Balanced fits 10 GB at 720p.
-    const bool noGpu = !c.mac && !exists("/dev/nvidiactl");
-    CHECK(contains(log, "memory auto -> Low Memory (8-16 GB)") ||
-              (noGpu && contains(log, "memory auto -> Balanced (16-32 GB)")),
-          "10 GB: Auto picks Low Memory");
+    CHECK(contains(log, "memory auto -> Low Memory (8-16 GB)"), "10 GB: Auto picks Low Memory");
     CHECK(j.state == "done" && !asked(*in, m, ""), "10 GB: runs without a question: " + j.state + " " + j.message);
     CHECK(contains(log, "\"memory\": \"low\"") || contains(log, "memory low"), "the manifest says Low Memory");
   }
@@ -1336,11 +1328,10 @@ void testMemoryTiers(Ctx& c) {
     CHECK(!contains(in->persistent, "not enough memory"), "24 GB RAM: no footer");
     CHECK(stagingLeftovers().empty(), "24 GB RAM: nothing staged");
   }
-  {
+  if (!c.ci) {
     // Auto, 12 GB card, 40 GB machine: Low Memory (~38 GB) is below the total but above what is free (the rest
     // of the system keeps its memory: any use above ~2 GB suffices, so this holds with or without Flame open): refused, "Close other applications and try again."
     EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "40"), d("LTXAG_OFFLOAD_DISK", "0");
-    Ballast use(4);
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
     const std::string e = refused(*in, m);

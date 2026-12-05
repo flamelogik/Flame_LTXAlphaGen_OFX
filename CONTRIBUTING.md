@@ -44,7 +44,9 @@ publishing). On Rocky 9 (container) and macOS arm64 it checks that the tag match
 `LTXAG_VERSION` in `CMakeLists.txt`, builds the release bundle, runs ctest, runs the system
 test's fast tier on a dev build and packages `LTXAlphaGen-<version>-rocky9.tar.gz` and
 `-macos-arm64.tar.gz` with `.sha256` files. If both platforms pass, it publishes a GitHub
-**pre-release**. Hosted runners have no GPU: the real model is only tested by maintainers.
+**pre-release**. Hosted runners have no GPU: the real model is only tested by maintainers. CI is a sanity check, not the gate: it sets `LTXAG_SYSTEST_CI=1`, which leaves out the system-test cases
+that depend on what a real machine already uses (free RAM and GPU memory, the Auto pick on a small card).
+Maintainers run the whole fast tier and the full tier on real machines before a release is promoted.
 
 ## Releases (maintainers)
 

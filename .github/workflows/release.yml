@@ -47,6 +47,8 @@ jobs:
 
       - name: Smoke test (system test fast tier, dev build, dummy worker)
         shell: bash
+        env:
+          LTXAG_SYSTEST_CI: "1"  # no GPU, little RAM: sanity only; the maintainers run the rest
         run: scripts/maintainer_test.sh --dev --work "$RUNNER_TEMP/systest" --out "$RUNNER_TEMP"
 
       # The work folder stays outside the checkout (the worker socket path must stay short).
@@ -102,6 +104,8 @@ jobs:
 
       - name: Smoke test (system test fast tier, dev build, dummy worker)
         shell: bash
+        env:
+          LTXAG_SYSTEST_CI: "1"  # a hosted runner: sanity only; the maintainers run the rest
         run: |
           JOB_PYTHON=$PY CMAKE_ARGS="-DWORKER_TEST_PYTHON=$PY $MAC_CMAKE_ARGS" \
             scripts/maintainer_test.sh --dev --work "$RUNNER_TEMP/systest" --out "$RUNNER_TEMP"
