@@ -53,6 +53,7 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--simulate", default="none", choices=["none", "oom", "crash", "hang"])
     ap.add_argument("--precision", default="bf16")
+    ap.add_argument("--offload", default="off", choices=["off", "ram", "disk"])
     args = ap.parse_args()
     chunks = [tuple(int(v) for v in c.split(":")) for c in args.chunks.split(",")]
 
@@ -60,7 +61,7 @@ def main() -> int:
     say("info", f"python={sys.executable} {sys.version.split()[0]} pid={os.getpid()}")
     say("info", "env", " ".join(f"{k}={'set' if os.environ.get(k) else 'unset'}"
                                for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH")))
-    say("info", f"precision={args.precision} simulate={args.simulate} chunks={len(chunks)}")
+    say("info", f"precision={args.precision} offload={args.offload} simulate={args.simulate} chunks={len(chunks)}")
 
     step_s = args.seconds / (DENOISE_STEPS + 2)
 

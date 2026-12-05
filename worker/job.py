@@ -21,8 +21,9 @@ Real worker (manifest has worker_python): talks to the RESIDENT worker server ov
 (ltx_worker.py --serve; decisions 11/19/33/55), starting it if none is running. Extra manifest
 fields: worker_socket, unload, flame_pid, colour ("Auto"|"Bypass"), colour_tag (the colourspace the
 host delivered; absent = ""), ocio_config, seed. holds[] (one per chunk, decisions
-74/75): the Frame Hold the worker applies; the progress weights chunks by model frames. Dummy worker: one subprocess
-per job, as before.
+74/75): the Frame Hold the worker applies; the progress weights chunks by model frames. offload
+("off"|"ram"|"disk") and sim_vram_gb (decision 82; absent = "off" / 0): passed to the worker, a
+change restarts it. Dummy worker: one subprocess per job, as before.
 Progress window (user request 2026-10-11): the worker's "stage"/"step" lines drive a Tracker;
 a 1 s ticker redraws "Chunk i/n · frames a–b of N · step k/8 · m:ss elapsed · about m:ss left",
 so the elapsed time proves the job is alive even in stages without steps. The time left appears
@@ -214,7 +215,9 @@ def record_vram(m: dict, line: str, state: str) -> None:
         return  # no preflight numbers (smoke tools, dummy): nothing to compare in the CSV
     path = os.path.join(os.path.dirname(log_path()), "vram_stats.csv")
     row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "job": m.get("job_id"), "state": state,
-           "precision": m.get("precision"), "width": m.get("width"), "height": m.get("height"),
+           # offload runs (82) apart from GPU-only ones, without changing the CSV's columns
+           "precision": m.get("precision") + (f"+offload-{m['offload']}" if m.get("offload", "off") != "off" else ""),
+           "width": m.get("width"), "height": m.get("height"),
            "model_w": est.get("model_w"), "model_h": est.get("model_h"), "model_frames": est.get("model_frames"),
            "chunks": len(m.get("chunks", [])), "resident": int(not m.get("unload", True)),
            "gpu": est.get("gpu"), "total_gb": est.get("total_gb"), "driver": est.get("driver"),
@@ -355,7 +358,8 @@ class ResidentChannel:
             m = self.m
             cmd = [m["worker_python"], "-I", "-B", m["worker"], "--serve", self.sock_path,
                    "--precision", m["precision"], "--flame-pid", str(m.get("flame_pid", 0)),
-                   *m.get("worker_args", [])]
+                   "--offload", self.request.get("offload", "off"),
+                   "--sim-vram-gb", str(self.request.get("sim_vram_gb", 0.0)), *m.get("worker_args", [])]
             if self.request.get("unload", True):
                 cmd.append("--rebuild-transformer")  # decision 55: lower peak when not resident
             out = open(os.path.join(os.path.dirname(self.sock_path), "worker.out"), "w")
@@ -455,7 +459,8 @@ def main() -> int:
     cache.mark_pending(root, keys, os.getpid())
     t_start = time.time()
     log.info(f"start: {m['frames']} frames {m['width']}x{m['height']}, chunks={chunks}, "
-             f"merge={merge} roi={roi} holds={m.get('holds')} precision={m['precision']} simulate={m['simulate']} sim_seconds={m['seconds']} "
+             f"merge={merge} roi={roi} holds={m.get('holds')} precision={m['precision']} offload={m.get('offload', 'off')} "
+             f"sim_vram_gb={m.get('sim_vram_gb', 0)} simulate={m['simulate']} sim_seconds={m['seconds']} "
              f"python={sys.executable} {sys.version.split()[0]} ui={ui}")
     cache.write_status(root, job_id, "running", "", chunks_done=0, chunks=len(chunks),
                        frames_done=0, frames=len(keys))
@@ -479,13 +484,15 @@ def main() -> int:
                        "chunks": chunks, "out_prefix": out_prefix, "colour": m.get("colour", "Bypass"),
                        "colour_tag": m.get("colour_tag", ""), "ocio_config": m.get("ocio_config", ""), "precision": m["precision"],
                        "model_dir": m["model_dir"], "unload": bool(m.get("unload", True)),
-                       "seed": int(m.get("seed", 1234)), "holds": holds}
+                       "seed": int(m.get("seed", 1234)), "holds": holds,
+                       "offload": m.get("offload", "off"), "sim_vram_gb": float(m.get("sim_vram_gb", 0.0) or 0.0)}
             channel = ResidentChannel(m, request, progress, tracker)
         else:
             channel = SubprocessChannel(
                 [sys.executable, "-I", "-B", m["worker"], "--in", m["input"],
                  "--chunks", ",".join(f"{s}:{n}" for s, n in chunks), "--out-prefix", out_prefix,
-                 "--seconds", str(m["seconds"]), "--simulate", m["simulate"], "--precision", m["precision"]])
+                 "--seconds", str(m["seconds"]), "--simulate", m["simulate"], "--precision", m["precision"],
+                 "--offload", m.get("offload", "off")])
     except KeyboardInterrupt:
         state, message = "cancelled", "cancelled by user"
     except Exception as exc:  # noqa: BLE001 - becomes the job's failure message
