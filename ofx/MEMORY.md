@@ -125,7 +125,7 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   `memory_tiers` (fast tier: Auto picks Fast on 200 GB, Balanced on 16 GB, Low Memory on 10 GB; the bf16
   offer; Fast → Balanced offer, No cancels after one question; host-RAM refusal (no question, no footer) on a
   Balanced/Low node at 16, 28 GB (total) and 44 GB (free now): "Try setting Memory to Auto."; Auto on 12 GB /
-  24 GB RAM: the README pointer, nothing staged; Auto at 46 GB (free now): "Close other applications and try
+  24 GB RAM: the README pointer, nothing staged; Auto at 40 GB (free now): "Close other applications and try
   again."; Low with the flag on (Disk, 32 GB: the time warning, verbatim); Disk + a 4 GB card: both warnings in
   exactly one question; the dialog texts (headline + "(simulated)", the question and Yes/No line last); Save Default; old Offload values; a saved Unload off on a 28 GB card where Fast fits only unloaded,
   explicit Fast and Auto: the log line, the plan and manifest `unload=True`, the node and config unchanged;
