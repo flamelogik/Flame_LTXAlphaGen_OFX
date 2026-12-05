@@ -1318,17 +1318,17 @@ void testMemoryTiers(Ctx& c) {
     CHECK(stagingLeftovers().empty(), "24 GB RAM: nothing staged");
   }
   {
-    // Auto, 12 GB card, 46 GB machine: Low Memory (~38 GB) is below the total but above what is free (the rest
-    // of the system keeps its memory): refused, "Close other applications and try again."
-    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "46"), d("LTXAG_OFFLOAD_DISK", "0");
+    // Auto, 12 GB card, 40 GB machine: Low Memory (~38 GB) is below the total but above what is free (the rest
+    // of the system keeps its memory: any use above ~2 GB suffices, so this holds with or without Flame open): refused, "Close other applications and try again."
+    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "40"), d("LTXAG_OFFLOAD_DISK", "0");
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
     const std::string e = refused(*in, m);
-    CHECK(j.state == "none" && !asked(*in, m, ""), "46 GB RAM: no question, no job");
+    CHECK(j.state == "none" && !asked(*in, m, ""), "40 GB RAM: no question, no job");
     CHECK(e.rfind("Not enough memory for Low Memory mode (simulated)\n\nIt needs about ", 0) == 0 &&
-              contains(e, "This computer has 46.0 GB, ") &&
+              contains(e, "This computer has 40.0 GB, ") &&
               endsWith(e, " GB of it free right now.\n\nClose other applications and try again."),
-          "46 GB RAM, Auto node: free now, close other applications: " + e);
+          "40 GB RAM, Auto node: free now, close other applications: " + e);
   }
   {
     // Per-run override (ofx/MEMORY.md): a saved Unload GPU off on a card where Fast fits only without the
