@@ -67,6 +67,18 @@ test's fast tier on a dev build and packages `LTXAlphaGen-<version>-rocky9.tar.g
 5. A failed hardware test: fix, bump the version (or tag `v0.2.2-rc2` on the fixed commit) and
    start again. Edit the release notes on GitHub if you want to add what's new.
 
+## Previews (maintainers)
+
+To let people try an unreleased branch without building it: Actions > preview > Run workflow,
+pick the branch and give the preview a name (lowercase letters, digits, dashes), or
+`gh workflow run preview.yml --ref <branch> -f name=<name>`. `.github/workflows/preview.yml`
+builds the Rocky 9 package, runs ctest and the system test's fast tier, and (re)creates the GitHub
+pre-release `preview-<name>` with `LTXAlphaGen-<version>-preview-<commit>-rocky9.tar.gz` and its
+`.sha256`. Running it again replaces that release and moves the tag. It is Linux only, never
+Latest, not a `v*` tag (so `release.yml` and `promote.yml` ignore it) and not hardware-tested; the
+release notes say so. When the branch is merged or dropped, delete the preview:
+`gh release delete preview-<name> --cleanup-tag --yes`.
+
 ## Licence
 
 The project is licensed under the [Mozilla Public License 2.0](LICENSE); see [NOTICE](NOTICE) for
