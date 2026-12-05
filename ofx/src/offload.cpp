@@ -84,6 +84,12 @@ VramInfo simulateVram(const VramInfo& real, double simGB) {
   return v;
 }
 
+double availableGPU(const VramInfo& v, double residentGB, double reserveGB) {
+  double have = v.freeGB + residentGB;
+  if (v.ok) have = std::min(have, v.totalGB);
+  return have - reserveGB;
+}
+
 HostRam simulateRam(const HostRam& real, double simGB) {
   if (simGB <= 0.0) return real;
   HostRam r = real;

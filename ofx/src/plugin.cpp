@@ -1200,7 +1200,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
                       double head, int hold, bool* fits = nullptr) {
     const VramInfo v = vramView();
     unsigned pid = 0;
-    const double available = v.freeGB + residentWorkerGB(pid) - head;
+    const double available = availableGPU(v, residentWorkerGB(pid), head);
     auto needFor = [&](int s) {
       return vramNeed(fp8, tier, offload, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold),
                       resident).gb;
@@ -1292,7 +1292,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const VramInfo v = vramView();
     unsigned workerPid = 0;
     const double reusable = residentWorkerGB(workerPid);
-    const double available = v.freeGB + reusable - head;
+    const double available = availableGPU(v, reusable, head);
     LOGI("preflight: memory %s%s, %s offload %s %dx%d largest chunk %d model frames -> model %dx%dx%d, need %.1f "
          "GB%s; free %.1f + resident %.1f - reserve %.1f = %.1f GB available (nvml %s); disk offload %s",
          kMemoryTierKeys[int(tier)], autoNode ? " (auto)" : "", effectivePrecision(prec).c_str(), offloadArg(offload),

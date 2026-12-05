@@ -48,5 +48,9 @@ double simSetting(const char* env, const UserConfig& cfg, const char* key);
 // Without real GPU numbers the simulated card is empty (lets tests run on machines without a GPU).
 VramInfo simulateVram(const VramInfo& real, double simGB);
 HostRam simulateRam(const HostRam& real, double simGB);
+// GPU memory a run can use: free + what the idle resident worker holds (it is reused or freed), never
+// more than the card's total (a simulated card is smaller than the worker that is still holding the
+// real one), minus the reserve. Without GPU numbers (v.ok false): free + resident - reserve.
+double availableGPU(const VramInfo& v, double residentGB, double reserveGB);
 
 }  // namespace ltxag

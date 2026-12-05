@@ -55,6 +55,15 @@ int main() {
   check(v16.ok && near(v16.totalGB, 16.0) && near(v16.freeGB, 6.0), "sim VRAM 16: 10 GB in use leaves 6");
   check(near(simulateVram(real, 8.0).freeGB, 0.0), "sim VRAM below what is used: 0 free");
   check(near(simulateVram(real, 0.0).freeGB, 86.0), "sim 0 = real");
+  {  // an idle resident worker of 37 GB on a simulated 12 GB card must not make 34 GB "available"
+    VramInfo full;
+    full.ok = true, full.totalGB = 95.0, full.freeGB = 0.0;
+    check(near(availableGPU(simulateVram(full, 12.0), 37.0, 2.7), 12.0 - 2.7), "resident credit capped at the simulated total");
+    VramInfo r;
+    r.ok = true, r.totalGB = 95.0, r.freeGB = 60.0;
+    check(near(availableGPU(r, 20.0, 2.7), 80.0 - 2.7), "real card: free + resident");
+    check(near(availableGPU(VramInfo(), 0.0, 2.0), -2.0), "no GPU numbers: unchanged");
+  }
   const VramInfo none = simulateVram(VramInfo{}, 12.0);
   check(none.ok && near(none.freeGB, 12.0), "sim VRAM without a GPU: an empty card");
   HostRam hr;
