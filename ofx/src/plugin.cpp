@@ -1328,12 +1328,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
         const bool total = verdict == RamVerdict::ShortTotal;
         LOGW("preflight: host RAM need %.1f GB > %.1f GB %s: refused", ram.gb, total ? hr.totalGB : ramAvailable,
              total ? "total" : "available");
-        // One hint: a node not on Auto may fit another mode; on Auto, the README (or closing other applications
+        // One hint: a node not on Auto (and not already Low Memory, which Auto would refuse too) may fit another
+        // mode; otherwise the README (or closing other applications
         // when the computer has enough in total).
         error("Not enough memory for " + tierName + " mode" + sim + "\n\nIt needs about " + fmtGB(ram.gb) +
               " GB of free RAM. This computer has " + fmtGB(hr.totalGB) + " GB" +
               (total ? "" : ", " + fmtGB(ramAvailable) + " GB of it free right now") + ".\n\n" +
-              (!autoNode ? "Try setting Memory to Auto."
+              (!autoNode && tier != MemoryTier::Low ? "Try setting Memory to Auto."
                          : total ? "See \"Running with little memory\" in the README."
                                  : "Close other applications and try again."));
         // No footer: the popup says it (a footer for the same event showed as a second dialog in Flame).

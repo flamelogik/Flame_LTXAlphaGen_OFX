@@ -1255,6 +1255,8 @@ void testMemoryTiers(Ctx& c) {
     CHECK(contains(log, "memory low, offload ram") && contains(log, "disk offload off"), "flag off: Low uses RAM");
     CHECK(!asked(*in, m, "") && contains(refused(*in, m), "Not enough memory for Low Memory mode"),
           "flag off: refused, no question, no Disk");
+    CHECK(!contains(refused(*in, m), "Try setting Memory to Auto") && contains(refused(*in, m), "README"),
+          "explicit Low: Auto would be refused too, so the README line, not 'try Auto'");
     CHECK(j.state == "none", "refused: no job");
   }
   {
