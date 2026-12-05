@@ -38,13 +38,21 @@ constexpr double kOffloadBase = 3.2;
 constexpr double kOffloadPerMpxFrame = 0.13;
 // Upstream's DiffVAE decode planner (`recommended_decode_tiling_config`, diffusion_tiling.py:261) wants
 // this much free memory at chunk start or refuses the chunk (`too_large`). The worker asks for 2x width
-// and height (stage 1 native), and the planner budgets that 2x shape. Per model frame count: a + b x
-// native Mpx, an upper bound on a 0.2-8.4 native Mpx grid (planner bisected on the CPU, worker/CLAUDE.md 82;
-// within 0.1 GB, 73 frames up to 1.3 GB over). Longer counts in between take the next row.
+// and height (stage 1 native) and upstream plans for that 2x shape (4x the budget); when that plan finds
+// no tile the worker plans again for the native size (ltx_worker.py Engine.stream, ofx/MEMORY.md), so
+// the native plan is the floor. Per model frame count: a + b x native Mpx, an upper bound on a 0.2-8.4
+// Mpx grid (tools/vae_planner_floor.py --native, bisected on the CPU; within 0.1 GB).
 struct PlannerRow { int frames; double a, b; };
-constexpr PlannerRow kPlanner[] = {{9, 3.24, 4.74},  {17, 3.25, 5.32}, {33, 3.24, 6.49},  {49, 3.24, 7.65},
-                                   {73, 4.59, 9.02}, {97, 3.23, 9.46}, {121, 3.25, 9.49}, {145, 3.36, 10.91}};
+constexpr PlannerRow kPlanner[] = {{9, 3.23, 1.185},  {17, 3.24, 1.330}, {33, 3.24, 1.621},  {49, 3.24, 1.910},
+                                   {73, 3.23, 2.346}, {97, 3.24, 2.364}, {121, 3.24, 2.372}, {145, 3.34, 2.736}};
 constexpr double kOffloadHeldAtStart = 2.4;  // torch reserved at a chunk's start with the wrapper kept
+// Low Memory: peak allocated while denoising under torch caps (RAM offload, fp8, wrapper rebuilt per
+// chunk; A/B 2026-12-05, ofx/MEMORY.md): 720p x 33 4.6, HD x 33 8.4 (7.3 under an 8 GB cap), 720p x 73
+// 8.3, HD x 73 15.3 GB = a + b x Mpx·frames. Failed: HD x 73 under 12 GB, 720p x 145 under 10, HD x 145
+// under 16 (the reference encode). Plus context and margin: 0.5-1.5 GB above every run that worked.
+constexpr double kLowBase = 2.72;
+constexpr double kLowPerMpxFrame = 0.0825;
+constexpr double kLowMargin = 0.5;
 }  // namespace
 
 double decodePlannerFreeGB(int width, int height, int frames) {
@@ -55,14 +63,22 @@ double decodePlannerFreeGB(int width, int height, int frames) {
   return kPlanner[7].a + kPlanner[7].b * mpx;
 }
 
-VramNeed estimateVramNeedOffload(int width, int height, int frames) {
+VramNeed estimateVramNeedOffload(int width, int height, int frames, bool lowMemory) {
   double mpx = 0.0;
   VramNeed n = padded(width, height, frames, mpx);
+  const double floor = decodePlannerFreeGB(width, height, frames);
+  if (lowMemory) {
+    // The denoising peak sets the need; the decode plan takes the native floor at most (wrapper released).
+    n.gb = kLowBase + kLowPerMpxFrame * mpx * n.modelFrames + kPerMpxAboveHD * std::max(0.0, mpx - kHDMpx) +
+           kContext + kLowMargin;
+    n.gb = std::max(n.gb, floor + kContext);
+    return n;
+  }
   n.gb = kOffloadBase + kOffloadPerMpxFrame * mpx * n.modelFrames + kPerMpxAboveHD * std::max(0.0, mpx - kHDMpx) +
          kContext + kMargin;
   n.gb = std::min(n.gb, estimateVramNeed(true, width, height, frames, false).gb);
-  // The decode planner's floor dominates on small cards (12/16 GB caps: worker/CLAUDE.md 82).
-  n.gb = std::max(n.gb, decodePlannerFreeGB(width, height, frames) + kOffloadHeldAtStart + kContext);
+  // The decode planner's floor with the wrapper held (12/16 GB caps: worker/CLAUDE.md 82).
+  n.gb = std::max(n.gb, floor + kOffloadHeldAtStart + kContext);
   return n;
 }
 

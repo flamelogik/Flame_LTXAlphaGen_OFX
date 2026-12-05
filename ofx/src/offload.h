@@ -16,6 +16,20 @@ constexpr int kOffloadModes = 3;
 extern const char* const kOffloadNames[kOffloadModes];  // UI: Off, RAM, Disk (setups store the index)
 const char* offloadArg(Offload o);                      // manifest / worker: off, ram, disk
 
+// The Memory dropdown (decision 82; ofx/MEMORY.md): tiers named for what they do and the GPU they
+// suit. Auto picks Fast, Balanced or Low Memory per Process from the estimates; Disk is never a
+// choice, only Low Memory's fallback when the host RAM is too small and Disk is allowed.
+enum class MemoryTier { Auto = 0, Fast = 1, Balanced = 2, Low = 3 };
+constexpr int kMemoryTiers = 4;
+extern const char* const kMemoryTierNames[kMemoryTiers];  // UI labels (setups store the index)
+extern const char* const kMemoryTierKeys[kMemoryTiers];   // logs, manifest, user config: auto fast balanced low
+MemoryTier memoryTierFromKey(const std::string& key);     // unknown -> Auto
+// Fast = GPU-only; Balanced = RAM; Low Memory = RAM, or Disk if RAM does not fit the host and Disk is allowed.
+Offload offloadForTier(MemoryTier t, bool ramFitsHost, bool diskAllowed);
+// Disk streaming is a hail mary (cold page cache: ~40 min per chunk): $LTXAG_OFFLOAD_DISK if set,
+// else the user-config key offload_disk, else on in dev builds only. "1" = on, anything else off.
+bool diskOffloadAllowed(const UserConfig& cfg, bool devBuild);
+
 // Host memory a run needs while the worker runs (decision 82). Pinned memory cannot be swapped,
 // so this is checked against what is available now, before staging adds its frames.
 struct RamNeed {

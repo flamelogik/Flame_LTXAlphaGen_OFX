@@ -12,8 +12,8 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 - `src/transport.*`: staged frame files, written with `write()`, never mmap (no SIGBUS in Flame).
 - `src/process.*`: `posix_spawn` in its own process group with a cleaned env (strips `PYTHON*`,
   `LD_LIBRARY_PATH`, `LD_PRELOAD`, `HF_TOKEN`; macOS also `DYLD_*`); detached launch via `sh &`.
-- `src/vram_estimate.*`: the memory model (decisions 34/56; offload 82). `src/offload.*`: host-RAM need and the
-  memory simulation (82, pure). `src/log.*`, `env_info.*`,
+- `src/vram_estimate.*`: the memory model (decisions 34/56; offload 82). `src/offload.*`: Memory tiers, host-RAM
+  need, the Disk flag and the memory simulation (82, pure). Design: `MEMORY.md`. `src/log.*`, `env_info.*`,
   `marker.*` (marker + overlay), `user_config.*`, `half.h` (F16C; NEON on ARM64).
 - `src/platform.h` (64): `stagingDir`, `queryVram`, `queryGpuProcesses`, `processName`,
   `platformSnapshot`, `showTextFile`; CMakeLists.txt picks the files (another OS stops configure).
@@ -180,81 +180,10 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
     node's matte socket arrives in the source alpha.
 - **Limits:** Process stages and reprocesses the **whole clip** (~12.5 MB per HD frame staged).
 
-## Preflight and the memory model (decisions 34, 56)
+## Preflight, the memory model and the Memory tiers (decisions 34, 56, 82)
 
-- **56. Warn instead of refusing, record every run, learn locally later.** The estimate comes
-  from one 96 GB card, so unseen GPUs may be over- or under-estimated.
-  - **Yes/No warning (built):** `sendMessage(eMessageQuestion)`; Yes processes, No cancels; no
-    answer → proceed with a footer warning. Lists the estimate, free + LTX worker − reserve, and
-    what Flame and other apps hold (NVML per process). A live resident worker's memory always
-    counts as available, whatever its precision (a mismatch restarts it).
-  - **Record (built):** the manifest carries estimate, free, total, resident, reserve, model size,
-    GPU, driver, warned; the worker's `vram` line and job.py's `logs/vram_stats.csv` row are in
-    `worker/CLAUDE.md`.
-  - **Step 2, local correction (not planned until needed, user 2026-10-14):** one factor per precision = median(observed /
-    predicted) over successful runs; inactive below ~10 runs; clamped ~0.8–1.3; falls slowly, rises
-    fast after an OOM or near-OOM; in the user config, logged, with a "Reset estimate" action.
-  - **Caveat:** a success only bounds the need from above, an OOM from below; use allocated /
-    lowest-free numbers (not nvidia-smi).
-- **Measurements** (official CLI, RTX PRO 6000 Blackwell 96 GB, fresh process per run incl. model
-  load, Gemma loaded and freed in process):
-
-  | Size | Frames | bf16 peak | fp8 peak | Time |
-  |---|---|---|---|---|
-  | 1920×1088 | 49 | 44.9 GB | 27.5 GB | ~73 s |
-  | 1920×1088 | 97 | 51.7 GB | 34.1 GB | ~144 s |
-  | 1920×1088 | 145 | **58.8 GB** | **41.3 GB** | ~239 s |
-  | 3840×2176 | 49 | 67.8 GB | 54.1 GB | ~425 s |
-  | 6144×3264 | 49 / 25 | — | fails | — |
-
-  fp8 saves ~17 GB at no speed cost; HD needs ~0.145 GB and ~1.6 s per frame.
-- **RTX A6000 48 GB** (Ampere, a user's `vram_stats.csv`, plugin 0.1.2/0.1.3, 2026-10-12/14):
-  fp8 HD × 73 estimated 31.5, used 29.4–29.9 GB (4 runs), 268–290 s per chunk (~2.7× the
-  Blackwell); bf16 HD Quarter (33) estimated 42.8, used 41.5 GB, lowest free 3.2 GB, ~115 s per
-  chunk. The estimate is 1.2–2 GB high here (safe); its warnings for fp8 Full 145 (42.2 vs 42.1)
-  and bf16 Half (48.7 vs 41.0) were declined, so those are untested.
-- **Estimate** (`test_vram_estimate`): need = 19.5 GB (fp8) or 36.8 GB (bf16) + 0.0718 GB per
-  Mpx·frame of the padded largest chunk + 0.70 GB per Mpx above HD + 1 GB; within 0.4 GB at HD.
-- **Resident refit:** with the transformer kept, later chunks run the reference encode on top of
-  it (A/B HD 2 × 145 fp8: chunk 1 peak 40.5 GB, chunk 2 52.2 allocated = 18.2 held + 34.0). So
-  resident need = max(non-resident, T + 1.56 + 0.1088 GB per Mpx·frame + 0.7 + 1), T = held
-  reserved (fp8 21.7, bf16 36.8). Covers 12 cases within 0.4–2.8 GB; in Flame 720p bf16 45.9
-  estimated / 44.7 used, HD 180 fp8 resident 57.9 / 57.0.
-- **MPS** (`mps` flag, decision 65): need = 44.5 + 0.231 GB per Mpx·frame + 1, fitted to the M1
-  runs in `worker/CLAUDE.md`. Free memory on a Mac = min(working set, available RAM), so Auto picks
-  Half or Quarter there. Over-committed Metal swaps instead of raising an OOM; the warning says so.
-  Resident case on MPS: UNVERIFIED. fp16 (68) uses the bf16 model (equal at 720p; HD unmeasured).
-- **Mac precision:** fp8 is refused at Process (MPS has none; 34) but stays in the dropdown (user
-  2026-10-13: explains the difference, keeps stored indexes). **68:** `effectivePrecision()` makes
-  "bf16" "fp16" if `transformer_fp16=1` (cache key, manifest, warning; the worker restarts).
-
-## Weight offload (decision 82, PROPOSED, built 2026-12-05, branch `feature/offload`)
-
-- Param `offload` **Off / RAM / Disk** (index stored, default Off = before 82; release builds too) in the 6th
-  column, now "Motion, Memory" (2 + 2 + 1 rows). On: Precision is set to fp8 and disabled (34: visible, not
-  silent); `precisionIndex()` is fp8 whenever offload is on. macOS: disabled, ignored (CUDA only). Not in the cache
-  key: RAM/Disk mattes are bit-identical to GPU-only at the same free GPU memory; the decode tiling
-  follows free memory, which was never in the key either (worker/CLAUDE.md). Manifest `offload`, `sim_vram_gb`, `sim_ram_gb`.
-- `estimateVramNeedOffload` (one formula; the kept wrapper holds little): 3.2 + 0.13 × Mpx·frames + context +
-  margin, capped at the GPU-only Unload-on estimate (at HD 145 the VAE decode is the peak: GPU-only with Unload on
-  41.3 GB, RAM offload 41.6). 720p 33/73/145 est 9.0/13.9/22.7 vs 8.1/13.2/22.4; HD 13.9/24.7/42.2 vs
-  12.7/24.3/41.6. Then at least **the decode planner's floor** (`decodePlannerFreeGB`) + 2.4 held + context:
-  upstream refuses a chunk unless this much is free at its start (it budgets the worker's 2× request
-  shape); 720p 33/73/145 9.3/12.1/13.6, HD 16.8/22.8/26.1 GB. So a **16 GB card runs 720p × 33 only, HD not at
-  all**; 24 GB (est.): HD × 33, 720p × 73. Offload pays most at short chunks (720p 33: 12.5 est vs 24 GB). Auto uses it
-  (same rule, longest that fits: with offload every chunk streams all weights each step, so fewer chunks is faster).
-- **Host RAM check** (`offload.*`, offload on only): pinned (RAM 34 GB while loading / 27 GB after; Disk 3.5) +
-  worker + staged frames and results (8 B per pixel·frame) + max(4 GB, 10 % of RAM) for Flame vs `MemAvailable`
-  + a resident worker's `rss_gb`. Over → Yes/No (pinned memory can't be swapped), No cancels.
-- **Offer:** GPU-only over budget, CUDA, no Sim VRAM GB → if the offload estimate fits the GPU, RAM (else Disk)
-  whose host need fits is offered; Yes sets the node's Offload + fp8 and plans again (the question says so); No
-  → the usual "Process anyway?". Never switched on silently.
-- **Simulation (diagnostic):** `$LTXAG_SIM_VRAM_GB` / `$LTXAG_SIM_RAM_GB`, else config keys `sim_vram_gb` /
-  `sim_ram_gb` (as `log_level`). `vramView`/`ramView`: total = sim, free = sim − what is really used (no GPU →
-  an empty card, so CI runs it); defaults, Auto, preflight, the offer use it; logged `SIMULATION ACTIVE` at INFO
-  per Process; the worker caps torch too. Not simulated: the host RAM the worker really gets (use
-  `MEM_CAP` in `tools/offload_measure.sh`), PCIe and disk speed. System test `offload_sim` (fast tier).
-- UNVERIFIED in Flame: layout of the 6th column, disabled Precision display, the offer dialog text.
+Moved to `ofx/MEMORY.md`: the preflight and Yes/No warning (56), the VRAM estimate and its
+measurements, MPS memory, weight offload and the Memory dropdown (82), the Disk flag, the simulation.
 
 ## macOS platform layer (decisions 64, 65)
 

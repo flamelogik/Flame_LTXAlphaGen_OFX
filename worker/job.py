@@ -23,7 +23,7 @@ fields: worker_socket, unload, flame_pid, colour ("Auto"|"Bypass"), colour_tag (
 host delivered; absent = ""), ocio_config, seed. holds[] (one per chunk, decisions
 74/75): the Frame Hold the worker applies; the progress weights chunks by model frames. offload
 ("off"|"ram"|"disk") and sim_vram_gb (decision 82; absent = "off" / 0): passed to the worker, a
-change restarts it. Dummy worker: one subprocess per job, as before.
+change restarts it; memory (the tier, "low" = rebuild the transformer per chunk like Unload). Dummy worker: one subprocess per job, as before.
 Progress window (user request 2026-10-11): the worker's "stage"/"step" lines drive a Tracker;
 a 1 s ticker redraws "Chunk i/n · frames a–b of N · step k/8 · m:ss elapsed · about m:ss left",
 so the elapsed time proves the job is alive even in stages without steps. The time left appears
@@ -360,7 +360,7 @@ class ResidentChannel:
                    "--precision", m["precision"], "--flame-pid", str(m.get("flame_pid", 0)),
                    "--offload", self.request.get("offload", "off"),
                    "--sim-vram-gb", str(self.request.get("sim_vram_gb", 0.0)), *m.get("worker_args", [])]
-            if self.request.get("unload", True):
+            if self.request.get("rebuild_transformer", True):
                 cmd.append("--rebuild-transformer")  # decision 55: lower peak when not resident
             out = open(os.path.join(os.path.dirname(self.sock_path), "worker.out"), "w")
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
@@ -485,7 +485,9 @@ def main() -> int:
                        "colour_tag": m.get("colour_tag", ""), "ocio_config": m.get("ocio_config", ""), "precision": m["precision"],
                        "model_dir": m["model_dir"], "unload": bool(m.get("unload", True)),
                        "seed": int(m.get("seed", 1234)), "holds": holds,
-                       "offload": m.get("offload", "off"), "sim_vram_gb": float(m.get("sim_vram_gb", 0.0) or 0.0)}
+                       "offload": m.get("offload", "off"), "sim_vram_gb": float(m.get("sim_vram_gb", 0.0) or 0.0),
+                       # 55; Low Memory (82) never keeps the streaming wrapper, so the decode gets its memory
+                       "rebuild_transformer": bool(m.get("unload", True)) or m.get("memory") == "low"}
             channel = ResidentChannel(m, request, progress, tracker)
         else:
             channel = SubprocessChannel(

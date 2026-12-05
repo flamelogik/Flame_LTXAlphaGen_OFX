@@ -85,6 +85,8 @@ log = Logger("worker")
 
 
 OFFLOAD_MODES = ("off", "ram", "disk")  # decision 82: upstream OffloadMode NONE / CPU / DISK
+# Upstream's DiffVAE decode planner refusing a chunk (diffusion_tiling.py:402, decision 72/82).
+NO_DECODE_TILE = "Cannot fit a DiffVAE decode tile"
 
 
 def sim_vram_from_env() -> float:
@@ -352,7 +354,8 @@ class Engine:
     """The loaded pipeline. One per process; serves any number of jobs."""
 
     def __init__(self, model_dir: str, embeddings: str, precision: str, emit, keep_transformer: bool = True,
-                 frames_on_gpu: bool = False, offload: str = "off", sim_vram_gb: float = 0.0):
+                 frames_on_gpu: bool = False, offload: str = "off", sim_vram_gb: float = 0.0,
+                 native_decode_plan: bool = False):
         import torch
 
         import ltx_pipelines.ic_lora as ic_lora
@@ -367,6 +370,7 @@ class Engine:
         offload = offload_for(self.accel.kind, precision, offload, emit)
         self.offload = offload
         self.frames_on_gpu = frames_on_gpu  # A/B only: the pre-2026-10-11 behaviour
+        self.native_decode_plan = native_decode_plan  # A/B only: skip the default decode plan (82)
         self.fp16 = precision == "fp16"  # decision 68
         t0 = time.time()
         emit("info", self.accel.describe())
@@ -498,6 +502,39 @@ class Engine:
     def vram_gb(self) -> float:
         return self.accel.reserved_gb()
 
+    def stream(self, request: dict, wp: int, hp: int, frames: int, label: str, emit):  # noqa: ANN201
+        """stream_chunks with upstream's default decode plan; only if that finds no tile, again with
+        the tiles planned for the native size (decision 82). The refusal comes from the planner in
+        stream_chunks' set-up (ic_lora.py:486), before any denoising, so the retry costs nothing."""
+        try:
+            if self.native_decode_plan:
+                raise ValueError(NO_DECODE_TILE + " (A/B: --native-decode-plan)")
+            decoded, _, _ = self.pipeline.stream_chunks(**request)
+            return decoded
+        except ValueError as exc:
+            if NO_DECODE_TILE not in str(exc):
+                raise
+        tiling = self.native_decode_tiling(wp, hp, frames)  # its own refusal = too_large
+        emit("info", f"{label}: decode tiles planned for the native {wp}x{hp} (no tile fitted the default plan): "
+                     f"{tiling.frames.tile_size}f x {tiling.height.tile_size}x{tiling.width.tile_size}, "
+                     f"free {self.accel.free_gb():.1f} GB")
+        decoded, _, _ = self.pipeline.stream_chunks(**request, tiling_config=tiling)
+        return decoded
+
+    def native_decode_tiling(self, wp: int, hp: int, frames: int):  # noqa: ANN201 - a TileSizeConfig
+        """Decision 82: DiffVAE decode tiles planned for the size the decoder really produces.
+        The worker requests 2x width/height (stage 1 native), and upstream plans the decode for that
+        request (ic_lora.py:486 ensure_tiling_config -> helpers.py:150 tiling_config_for_vae), budgeting
+        4x the stage-4 features and accumulator: HD x 33 wants 16.8 GB free instead of 6.6. Used only
+        when that default plan finds no tile, so every run that fitted before is unchanged. A concrete
+        TileSizeConfig passes stream_chunks' tiling_config (ic_lora.py:682; validated against the VAE
+        grid only, helpers.py:228, tiling.py:846), same arguments as upstream's own call."""
+        from ltx_pipelines.utils.helpers import tiling_config_for_vae
+
+        dec = self.pipeline.video_decoder
+        return tiling_config_for_vae(dec.checkpoint_path, height=hp, width=wp, num_frames=frames,
+                                     diffvae_optimization=dec.diffvae_optimization, device=self.pipeline.device)
+
     def run(self, inp: str, chunks, out_prefix: str, conv: colour.Converter, emit, seed: int = SEED_DEFAULT,
             holds=None):
         torch, accel = self.torch, self.accel
@@ -556,10 +593,10 @@ class Engine:
             with torch.inference_mode():
                 # stream_chunks, not __call__: __call__'s pipeline_output_from_chunks insists on audio,
                 # and audio decoding is disabled (injection 4).
-                decoded, _, _ = self.pipeline.stream_chunks(
-                    prompt="", seed=seed, height=hp * 2, width=wp * 2, num_frames=np_, frame_rate=FRAME_RATE,
-                    images=[], video_conditioning=[(MEMORY_REF, 1.0)], skip_stage_2=True,
-                    vae_dtype=torch.bfloat16 if self.fp16 else None)
+                request = dict(prompt="", seed=seed, height=hp * 2, width=wp * 2, num_frames=np_,
+                               frame_rate=FRAME_RATE, images=[], video_conditioning=[(MEMORY_REF, 1.0)],
+                               skip_stage_2=True, vae_dtype=torch.bfloat16 if self.fp16 else None)
+                decoded = self.stream(request, wp, hp, np_, label, emit)
                 video = torch.cat([c.video.to("cpu") for c in decoded], dim=0)  # (F,H,W,C) bf16 in [0,1]
             MemoryFrameSource.frames = None
             v = video.float()
@@ -594,7 +631,7 @@ def classify(exc: BaseException) -> tuple[str, str]:
         return "oom", f"out of GPU memory: {str(exc).splitlines()[0]}"
     if isinstance(exc, FileNotFoundError):
         return "input", str(exc)
-    if isinstance(exc, ValueError) and "Cannot fit a DiffVAE decode tile" in str(exc):  # decision 72
+    if isinstance(exc, ValueError) and NO_DECODE_TILE in str(exc):  # decision 72
         # Also a long chunk on a small GPU (82: 720p x 73 under a 12 GB cap).
         return "too_large", ("frame or chunk too large for the LTX decoder in the free GPU memory: use a "
                              "shorter Chunk Size, scale the clip down before the node and the matte up after "
@@ -615,7 +652,8 @@ def one_shot(a) -> int:  # noqa: ANN001
     try:
         conv = colour.Converter(a.colour, a.ocio_config, a.colour_tag)
         engine = Engine(a.model_dir, a.embeddings, a.precision, emit, keep_transformer=not a.rebuild_transformer,
-                        frames_on_gpu=a.frames_on_gpu, offload=a.offload, sim_vram_gb=a.sim_vram_gb)
+                        frames_on_gpu=a.frames_on_gpu, offload=a.offload, sim_vram_gb=a.sim_vram_gb,
+                        native_decode_plan=a.native_decode_plan)
         engine.run(a.inp, [tuple(int(v) for v in c.split(":")) for c in a.chunks.split(",")],
                    a.out_prefix, conv, emit, a.seed,
                    [int(k) for k in a.holds.split(",")] if a.holds else [a.hold] * len(a.chunks.split(",")))
@@ -632,10 +670,12 @@ def one_shot(a) -> int:  # noqa: ANN001
 # --------------------------------------------------------------------------- serve mode
 def request_matches(req: dict, a) -> bool:  # noqa: ANN001 - the server's argparse namespace
     """A request the loaded engine can serve; else the server restarts. Offload and the
-    simulated VRAM cap (82) load differently, like precision."""
+    simulated VRAM cap (82) load differently, like precision; Low Memory (82) needs a server that
+    rebuilds the transformer per chunk (an older client sends no rebuild_transformer: any server)."""
     return (req.get("precision") == a.precision and req.get("model_dir") == a.model_dir
             and req.get("offload", "off") == a.offload
-            and float(req.get("sim_vram_gb", 0.0) or 0.0) == float(a.sim_vram_gb))
+            and float(req.get("sim_vram_gb", 0.0) or 0.0) == float(a.sim_vram_gb)
+            and bool(req.get("rebuild_transformer", a.rebuild_transformer)) == bool(a.rebuild_transformer))
 
 
 class Server:
@@ -679,7 +719,7 @@ class Server:
                                  lambda *p: log.info(" ".join(str(x) for x in p)),
                                  keep_transformer=not self.a.rebuild_transformer,
                                  frames_on_gpu=self.a.frames_on_gpu, offload=self.a.offload,
-                                 sim_vram_gb=self.a.sim_vram_gb)
+                                 sim_vram_gb=self.a.sim_vram_gb, native_decode_plan=self.a.native_decode_plan)
         except Exception as exc:  # noqa: BLE001
             kind, msg = classify(exc)
             log.error(f"server failed to load: {kind} {msg}\n{traceback.format_exc()}")
@@ -823,6 +863,8 @@ def main() -> int:
     ap.add_argument("--idle-timeout", type=float, default=IDLE_TIMEOUT_DEFAULT)
     ap.add_argument("--rebuild-transformer", action="store_true", help="A/B: upstream behaviour, rebuild per chunk")
     ap.add_argument("--frames-on-gpu", action="store_true", help="A/B: whole chunk on the GPU (pre-2026-10-11)")
+    ap.add_argument("--native-decode-plan", action="store_true",
+                    help="A/B: always plan the decode tiles for the native size (82; default: only if no tile fits)")
     ap.add_argument("--profile", action="store_true", help="timestamped LTX library logging to stdout")
     ap.add_argument("--seconds", default=None, help="ignored (dummy worker option)")
     ap.add_argument("--simulate", default="none", help="ignored (dummy worker option)")

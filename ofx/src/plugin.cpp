@@ -135,7 +135,7 @@ constexpr const char* kPChunkSize = "chunkSize";
 constexpr const char* kPMerge = "mergeMode";
 // [Motion, Memory]
 constexpr const char* kPFrameHold = "frameHold";
-constexpr const char* kPOffload = "offload";  // decision 82: Off / RAM / Disk (offload.h)
+constexpr const char* kPMemory = "memoryTier";  // decision 82: Auto / Fast / Balanced / Low Memory (offload.h)
 // [ROI]
 constexpr const char* kPRoiMargin = "roiMargin";
 constexpr const char* kPRoiMask = "roiMaskOutside";
@@ -160,6 +160,7 @@ constexpr const char* kPNodeId = "nodeId";
 constexpr const char* kPRefreshTick = "refreshTick";
 constexpr const char* kPRoiState = "roiState";
 constexpr const char* kPColour = "colourSpace";  // the old Input Colour dropdown (hidden)
+constexpr const char* kPOffload = "offload";  // the unreleased Off / RAM / Disk dropdown (hidden, 82)
 
 constexpr const char* kTokenCaptionDefault = "Hugging Face token:";
 
@@ -261,6 +262,7 @@ struct Defaults {
   int precision = 0;
   double headroomGB = 0.0;
   bool unload = true;
+  MemoryTier memory = MemoryTier::Auto;  // decision 82
   std::string source;
 };
 
@@ -304,7 +306,8 @@ Defaults computeDefaults() {
   if (cfg.count("precision")) d.precision = cfg.at("precision") == "fp8" ? 1 : 0;
   if (cfg.count("headroom_gb")) d.headroomGB = std::atof(cfg.at("headroom_gb").c_str());
   if (cfg.count("unload")) d.unload = cfg.at("unload") == "1";
-  if (cfg.count("precision") || cfg.count("headroom_gb") || cfg.count("unload"))
+  if (cfg.count("memory")) d.memory = memoryTierFromKey(cfg.at("memory"));
+  if (cfg.count("precision") || cfg.count("headroom_gb") || cfg.count("unload") || cfg.count("memory"))
     src += " + user config";
   d.source = src;
   return d;
@@ -433,7 +436,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     dst_ = fetchClip(kOfxImageEffectOutputClipName);
     chunkSize_ = fetchChoiceParam(kPChunkSize);
     frameHold_ = fetchChoiceParam(kPFrameHold);
-    offload_ = fetchChoiceParam(kPOffload);
+    memory_ = fetchChoiceParam(kPMemory);
+    legacyOffload_ = fetchChoiceParam(kPOffload);
     merge_ = fetchChoiceParam(kPMerge);
     roiMargin_ = fetchIntParam(kPRoiMargin);
     roiMask_ = fetchBooleanParam(kPRoiMask);
@@ -485,12 +489,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
         precision_->setValue(d.precision);
         headroom_->setValue(d.headroomGB);
         unload_->setValue(d.unload);
+        memory_->setValue(int(d.memory));
         // Input Colour: new nodes start on Auto. The param's default is Bypass so that a setup
         // saved before it existed loads as Bypass (the old default); see below for the others.
         colourMode_->setValue(kColourAuto);
         initialized_->setValue(true);
-        LOGI("new node: defaults [%s] precision=%s headroom=%.1f unload=%d input colour=Auto",
-             d.source.c_str(), kPrecisions[d.precision], d.headroomGB, int(d.unload));
+        LOGI("new node: defaults [%s] precision=%s headroom=%.1f unload=%d memory=%s input colour=Auto",
+             d.source.c_str(), kPrecisions[d.precision], d.headroomGB, int(d.unload), kMemoryTierKeys[int(d.memory)]);
       } else {
         // A setup saved with the old dropdown on a colour space (not Bypass): it wanted a
         // conversion, so it moves to Auto once; the old param is reset so this runs only once.
@@ -501,6 +506,19 @@ class AlphaGenEffect : public OFX::ImageEffect {
           legacyColour_->setValue(0);
           LOGI("input colour: saved setup had the old Input Colour '%s': now Auto",
                kLegacyColourSpaces[std::min(legacy, 5)]);
+        }
+        // Decision 82: a setup saved with the unreleased Offload dropdown (Off / RAM / Disk). RAM and
+        // Disk become Balanced (weights in RAM): Disk is no longer a choice (Low Memory falls back to
+        // it only when the RAM does not fit and Disk is allowed). Reset so this runs once.
+        int off = 0;
+        legacyOffload_->getValue(off);
+        if (off > 0) {
+          memory_->setValue(int(MemoryTier::Balanced));
+          legacyOffload_->setValue(0);
+          if (off == 2)
+            LOGW("memory: saved setup had Offload Disk, which is no longer a choice: now Balanced (weights in RAM)");
+          else
+            LOGI("memory: saved setup had Offload RAM: now Balanced");
         }
       }
       // Per-user values are not stored in setups; mirror them from the user config.
@@ -881,12 +899,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
   void handleParam(const std::string& name, double time) {
     if (name == kPProcess) {
       process(time);
-    } else if (name == kPOffload) {
-      // Decision 82: offload is fp8 only; the Precision shows it (fp8, disabled in
-      // refreshSetupUi) instead of a silent change at Process (34).
-      const Offload o = offloadMode();
-      if (o != Offload::Off) setPrecisionIfChanged(1);
-      LOGI("offload set to %s%s", kOffloadNames[int(o)], o != Offload::Off ? ": precision fp8" : "");
+    } else if (name == kPMemory) {
+      // Decision 82: Balanced and Low Memory offload weights, fp8 only; the Precision shows it (fp8,
+      // disabled in refreshSetupUi) instead of a silent change at Process (34).
+      const MemoryTier t = memoryTier();
+      if (offloadTier(t)) setPrecisionIfChanged(1);
+      LOGI("memory set to %s%s", kMemoryTierNames[int(t)], offloadTier(t) ? ": precision fp8" : "");
     } else if (name == kPPurgeNode) {
       purgeNode();
     } else if (name == kPSaveDefault) {
@@ -954,10 +972,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const bool closed = gateClosed();
     for (const char* p : {kPColourMode, kPProcess, kPShowMarker, kPPurgeNode, kPPrecision, kPUnload,
                           kPHeadroom, kPSaveDefault, kPChunkSize, kPMerge,
-                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPOffload}) {
-      // Decision 82: with offload the precision is fp8 and fixed; offload is CUDA only.
-      const bool on = !closed && !(!std::strcmp(p, kPPrecision) && offloadMode() != Offload::Off) &&
-                      !(!std::strcmp(p, kPOffload) && kMps);
+                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPMemory}) {
+      // Decision 82: Balanced / Low Memory fix the precision at fp8; the tiers are CUDA only.
+      const bool on = !closed && !(!std::strcmp(p, kPPrecision) && offloadTier(memoryTier())) &&
+                      !(!std::strcmp(p, kPMemory) && kMps);
       try {
         getParam(p)->setEnabled(on);
       } catch (const std::exception& e) {
@@ -994,18 +1012,20 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return dummy;
   }
 
-  // Decision 82: the node's offload mode; always Off on macOS (CUDA only).
-  Offload offloadMode() {
+  // Decision 82: the node's Memory tier; Fast on macOS (offload is CUDA only: Auto is Fast there).
+  MemoryTier memoryTier() {
     int idx = 0;
-    offload_->getValue(idx);
-    return kMps ? Offload::Off : Offload(std::min(std::max(idx, 0), kOffloadModes - 1));
+    memory_->getValue(idx);
+    return kMps ? MemoryTier::Fast : MemoryTier(std::min(std::max(idx, 0), kMemoryTiers - 1));
   }
+  static bool offloadTier(MemoryTier t) { return t == MemoryTier::Balanced || t == MemoryTier::Low; }
 
-  // The precision a run uses: fp8 whenever offload is on (82), else the Precision param.
+  // The precision a run uses: fp8 with Balanced / Low Memory (82), else the Precision param. Auto
+  // follows the param: Process sets it to fp8 when Auto resolves to an offloading tier.
   int precisionIndex() {
     int prec = 0;
     precision_->getValue(prec);
-    return offloadMode() != Offload::Off ? 1 : prec;
+    return offloadTier(memoryTier()) ? 1 : prec;
   }
 
   void setPrecisionIfChanged(int v) {
@@ -1161,9 +1181,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return std::atof(jsonField(info, "rss_gb").c_str());
   }
 
-  // The estimated GPU need of a chunk: GPU-only (34/56) or with weight offload (82).
-  VramNeed vramNeed(bool fp8, Offload offload, int w, int h, int modelFrames, bool resident) {
-    return offload != Offload::Off ? estimateVramNeedOffload(w, h, modelFrames)
+  // The estimated GPU need of a chunk: GPU-only (34/56; `resident` = the transformer stays between
+  // chunks) or with weight offload (82): Balanced with room for large decode tiles, Low Memory the
+  // least it runs with (ofx/MEMORY.md).
+  VramNeed vramNeed(bool fp8, MemoryTier tier, Offload offload, int w, int h, int modelFrames, bool resident) {
+    return offload != Offload::Off ? estimateVramNeedOffload(w, h, modelFrames, tier == MemoryTier::Low)
                                    : estimateVramNeed(fp8, w, h, modelFrames, resident, kMps);
   }
 
@@ -1171,25 +1193,62 @@ class AlphaGenEffect : public OFX::ImageEffect {
   // memory, else the smallest. Without NVML it takes Full. The overlap goes with the size.
   // With a Frame Hold (74) the model frames of a chunk are what counts. With offload (82) every
   // chunk streams all weights on every step, so the cost is per chunk: the longest that fits is
-  // also the fastest (the same rule, on the offload estimate).
-  int chooseChunkSize(int mode, bool fp8, Offload offload, int w, int h, int frames, bool resident, double head,
-                      int hold) {
-    if (mode > 0) return mode - 1;
+  // also the fastest (the same rule, on the offload estimate). `fits`: whether the size taken fits.
+  int chooseChunkSize(int mode, bool fp8, MemoryTier tier, Offload offload, int w, int h, int frames, bool resident,
+                      double head, int hold, bool* fits = nullptr) {
     const VramInfo v = vramView();
-    if (!v.ok) return 0;
     unsigned pid = 0;
     const double available = v.freeGB + residentWorkerGB(pid) - head;
+    auto needFor = [&](int s) {
+      return vramNeed(fp8, tier, offload, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold),
+                      resident).gb;
+    };
+    if (fits) *fits = true;
+    if (mode > 0) {
+      if (fits && v.ok) *fits = needFor(mode - 1) <= available;
+      return mode - 1;
+    }
+    if (!v.ok) return 0;
     for (int s = 0; s < kChunkSizes; ++s) {
-      const double need =
-          vramNeed(fp8, offload, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold), resident).gb;
-      LOGI("chunk size auto: %d frames/chunk needs %.1f GB%s, available %.1f GB", kSizeLen[s], need,
-           offload != Offload::Off ? " with offload" : "", available);
+      const double need = needFor(s);
+      LOGI("chunk size auto: %d frames/chunk needs %.1f GB (%s, offload %s), available %.1f GB", kSizeLen[s], need,
+           kMemoryTierKeys[int(tier)], offloadArg(offload), available);
       if (need <= available) return s;
     }
+    if (fits) *fits = false;
     return kChunkSizes - 1;
   }
 
-  enum class Preflight { Go, Cancel, SwitchOffload };
+  // Decision 82: host RAM for an offload mode against what is available (a resident worker's counts).
+  bool ramFits(Offload o, int clipFrames, int w, int h) {
+    const HostRam hr = ramView();
+    return !hr.ok || estimateHostRam(o, clipFrames, w, h, hr.totalGB).gb <= hr.availableGB + residentWorkerRamGB();
+  }
+
+  // The offload a tier runs with on this machine (Low Memory: Disk only if RAM does not fit and Disk is allowed).
+  Offload offloadFor(MemoryTier t, int clipFrames, int w, int h, bool diskOK) {
+    return offloadForTier(t, t != MemoryTier::Low || ramFits(Offload::Ram, clipFrames, w, h), diskOK);
+  }
+
+  // Decision 82, Memory Auto: the first of Fast, Balanced, Low Memory whose GPU estimate (at the chunk
+  // size Chunk Size would take) and host RAM need both fit. Nothing fits on the GPU: Low Memory, the
+  // least demanding, and the preflight asks (GPU or host memory). Disk is asked about too.
+  MemoryTier pickAutoTier(int chunkMode, bool fp8, int w, int h, int clipFrames, bool unload, double head,
+                          int hold, bool diskOK) {
+    for (MemoryTier t : {MemoryTier::Fast, MemoryTier::Balanced, MemoryTier::Low}) {
+      const Offload o = offloadFor(t, clipFrames, w, h, diskOK);
+      bool gpu = false;
+      const int s = chooseChunkSize(chunkMode, t == MemoryTier::Fast ? fp8 : true, t, o, w, h, clipFrames, !unload,
+                                    head, hold, &gpu);
+      const bool ram = o == Offload::Off || ramFits(o, clipFrames, w, h);
+      LOGI("memory auto: %s (offload %s) at %d frames/chunk: GPU %s, host RAM %s", kMemoryTierNames[int(t)],
+           offloadArg(o), kSizeLen[s], gpu ? "fits" : "does not fit", ram ? "fits" : "does not fit");
+      if (gpu && ram) return t;
+    }
+    return MemoryTier::Low;
+  }
+
+  enum class Preflight { Go, Cancel, SwitchTier };
 
   // Asks a Yes/No question (56): true = go ahead. No answer from the host = go ahead with a
   // footer warning.
@@ -1203,32 +1262,40 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return true;
   }
 
+  // Low Memory's Disk fallback reads the 42 GB bf16 file every step (worker/CLAUDE.md 82).
+  static std::string diskTimeText() {
+    return "The model's weights would be read from disk on every step: about 40 minutes per chunk from a "
+           "disk at 0.12 GB/s (measured), a few minutes from fast NVMe, near Balanced speed only while "
+           "the model file stays in the system's file cache.";
+  }
+
   // modelFrames: of the largest chunk, holds included (74/75). clipFrames: all staged frames.
-  // SwitchOffload: the user accepted weight offload (`switchTo`) instead of a GPU-only run that
-  // may not fit (82); the caller sets the param and plans again.
-  Preflight preflight(int modelFrames, int w, int h, int clipFrames, Offload offload, Offload& switchTo,
-                      std::string& vramJson) {
+  // tier: what this run uses (Auto resolved). SwitchTier: the user accepted an offloading tier
+  // (`switchTo`) instead of a GPU-only run that may not fit (82); the caller applies it and plans again.
+  Preflight preflight(int modelFrames, int w, int h, int clipFrames, MemoryTier tier, Offload offload, bool diskOK,
+                      MemoryTier& switchTo, std::string& vramJson) {
     const int prec = precisionIndex();
     double head = 0.0, simNeed = 0.0;
     bool unload = true;
     headroom_->getValue(head);
     unload_->getValue(unload);
     simNeed_->getValue(simNeed);
+    const bool autoNode = memoryTier() == MemoryTier::Auto;
     const double simV = simVramGB(), simR = simRamGB();
     if (simV > 0.0 || simR > 0.0)
       LOGI("preflight: SIMULATION ACTIVE (decision 82, diagnostic): GPU as %s GB, host RAM as %s GB",
            simV > 0.0 ? fmtGB(simV).c_str() : "real", simR > 0.0 ? fmtGB(simR).c_str() : "real");
-    const VramNeed est = vramNeed(prec == 1, offload, w, h, modelFrames, !unload);
+    const VramNeed est = vramNeed(prec == 1, tier, offload, w, h, modelFrames, !unload);
     const double need = simNeed > 0.0 ? simNeed : est.gb;
     const VramInfo v = vramView();
     unsigned workerPid = 0;
     const double reusable = residentWorkerGB(workerPid);
     const double available = v.freeGB + reusable - head;
-    LOGI("preflight: %s offload %s %dx%d largest chunk %d model frames -> model %dx%dx%d, need %.1f GB%s; free %.1f + "
-         "resident %.1f - reserve %.1f = %.1f GB available (nvml %s)",
-         effectivePrecision(prec).c_str(), offloadArg(offload), w, h, modelFrames, est.modelW, est.modelH,
-         est.modelFrames, need, simNeed > 0.0 ? " (simulated)" : "", v.freeGB, reusable, head, available,
-         v.ok ? "ok" : "unavailable");
+    LOGI("preflight: memory %s%s, %s offload %s %dx%d largest chunk %d model frames -> model %dx%dx%d, need %.1f "
+         "GB%s; free %.1f + resident %.1f - reserve %.1f = %.1f GB available (nvml %s); disk offload %s",
+         kMemoryTierKeys[int(tier)], autoNode ? " (auto)" : "", effectivePrecision(prec).c_str(), offloadArg(offload),
+         w, h, modelFrames, est.modelW, est.modelH, est.modelFrames, need, simNeed > 0.0 ? " (simulated)" : "",
+         v.freeGB, reusable, head, available, v.ok ? "ok" : "unavailable", diskOK ? "allowed" : "off");
 
     // Decision 82: pinned offload memory cannot be swapped; ask before it could starve Flame.
     const HostRam hr = ramView();
@@ -1236,6 +1303,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
     auto ramFor = [&](Offload o) { return estimateHostRam(o, clipFrames, w, h, hr.totalGB); };
     const double ramAvailable = hr.availableGB + ramResident;
     RamNeed ram;
+    if (offload == Offload::Disk &&
+        !ask("Low Memory: this computer's memory is too small to hold the model's weights (about " +
+                 fmtGB(ramFor(Offload::Ram).gb) + " GB needed, " + fmtGB(ramAvailable) + " GB available).\n\n" +
+                 diskTimeText() + "\n\nProcess anyway?",
+             "Processing with the weights read from disk: very slow."))
+      return Preflight::Cancel;
     if (offload != Offload::Off) {
       ram = ramFor(offload);
       LOGI("preflight: host RAM need %.1f GB (pinned %.1f, worker %.1f, staging %.1f, kept for Flame %.1f); "
@@ -1243,47 +1316,57 @@ class AlphaGenEffect : public OFX::ImageEffect {
            ram.gb, ram.pinnedGB, ram.workerGB, ram.stagingGB, ram.reserveGB, hr.availableGB, ramResident,
            ramAvailable, hr.totalGB, hr.ok ? "ok" : "unavailable");
       if (hr.ok && ram.gb > ramAvailable &&
-          !ask("Weight offload may not fit in this computer's memory.\n\nEstimated need: about " + fmtGB(ram.gb) +
-                   " GB = " + fmtGB(ram.pinnedGB) + " GB offloaded weights + " + fmtGB(ram.workerGB) +
-                   " GB worker + " + fmtGB(ram.stagingGB) + " GB staged frames + " + fmtGB(ram.reserveGB) +
-                   " GB kept for Flame.\nAvailable: " + fmtGB(ramAvailable) + " GB of " + fmtGB(hr.totalGB) +
-                   " GB.\n\nOffloaded weights are pinned: they cannot be swapped out, so Flame and other "
-                   "applications may slow down badly or be stopped by the system." +
-                   (offload == Offload::Ram ? " Offload Disk needs about " + fmtGB(ramFor(Offload::Ram).pinnedGB -
-                                                                            ramFor(Offload::Disk).pinnedGB) +
-                                                  " GB less."
-                                            : std::string()) +
+          !ask(std::string(kMemoryTierNames[int(tier)]) + " may not fit in this computer's memory.\n\nEstimated "
+                   "need: about " + fmtGB(ram.gb) + " GB = " + fmtGB(ram.pinnedGB) + " GB model weights + " +
+                   fmtGB(ram.workerGB) + " GB worker + " + fmtGB(ram.stagingGB) + " GB staged frames + " +
+                   fmtGB(ram.reserveGB) + " GB kept for Flame.\nAvailable: " + fmtGB(ramAvailable) + " GB of " +
+                   fmtGB(hr.totalGB) + " GB.\n\nThe weights are pinned: they cannot be swapped out, so Flame and "
+                   "other applications may slow down badly or be stopped by the system." +
+                   (offload == Offload::Ram && diskOK
+                        ? " Low Memory reads them from disk instead when the memory is short (far slower)."
+                        : std::string()) +
                    "\n\nProcess anyway?",
-               "Processing although weight offload may not fit in memory (need ~" + fmtGB(ram.gb) + " GB, available " +
-                   fmtGB(ramAvailable) + " GB)."))
+               "Processing although the model's weights may not fit in memory (need ~" + fmtGB(ram.gb) +
+                   " GB, available " + fmtGB(ramAvailable) + " GB)."))
         return Preflight::Cancel;
     }
 
     bool warned = false;
     if (v.ok && need > available) {
-      // Decision 82: GPU-only does not fit but offload would: offer it, never switch silently.
-      // RAM first (faster), Disk if only that fits the host memory.
+      // Decision 82: GPU-only does not fit but an offloading tier would: offer it, never switch silently.
+      // Balanced first (faster), then Low Memory (RAM, or Disk when RAM does not fit and Disk is allowed).
       if (offload == Offload::Off && !kMps && simNeed <= 0.0) {
-        const VramNeed offEst = estimateVramNeedOffload(w, h, modelFrames);
-        Offload alt = Offload::Off;
-        for (Offload o : {Offload::Ram, Offload::Disk})
-          if (alt == Offload::Off && offEst.gb <= available && (!hr.ok || ramFor(o).gb <= ramAvailable)) alt = o;
-        LOGI("preflight: GPU-only needs %.1f > %.1f GB; offload needs %.1f GB GPU -> offer %s", need, available,
-             offEst.gb, offloadArg(alt));
-        if (alt != Offload::Off) {
+        MemoryTier alt = MemoryTier::Fast;
+        Offload altOff = Offload::Off;
+        double altGB = 0.0;
+        for (MemoryTier t : {MemoryTier::Balanced, MemoryTier::Low}) {
+          const Offload o = offloadForTier(t, !hr.ok || ramFor(Offload::Ram).gb <= ramAvailable, diskOK);
+          const double gb = vramNeed(true, t, o, w, h, modelFrames, !unload).gb;
+          if (alt == MemoryTier::Fast && gb <= available && (!hr.ok || ramFor(o).gb <= ramAvailable))
+            alt = t, altOff = o, altGB = gb;
+        }
+        LOGI("preflight: GPU-only needs %.1f > %.1f GB -> offer %s (offload %s, %.1f GB GPU)", need, available,
+             kMemoryTierKeys[int(alt)], offloadArg(altOff), altGB);
+        if (alt != MemoryTier::Fast) {
           if (prep_) prep_->set(0.5, "Memory warning: answer the question in Flame", true);
           const std::string msg =
               "This clip may not fit in GPU memory: about " + fmtGB(need) + " GB needed, " + fmtGB(available) +
-              " GB available.\n\nWith weight offload to " + (alt == Offload::Ram ? "RAM" : "disk") +
-              " it needs about " + fmtGB(offEst.gb) + " GB of GPU memory and " + fmtGB(ramFor(alt).gb) +
-              " GB of host memory (incl. " + fmtGB(ramFor(alt).reserveGB) +
-              " GB kept for Flame), but each chunk is slower.\n\nYes: set this node to Offload " +
-              kOffloadNames[int(alt)] + " (Precision fp8) and process.\nNo: decide without offload.";
+              " GB available.\n\nWith Memory " + kMemoryTierNames[int(alt)] + " the model's weights stay in " +
+              (altOff == Offload::Ram ? "this computer's memory" : "the model file on disk") +
+              " and stream to the GPU: it needs about " + fmtGB(altGB) + " GB of GPU memory and " +
+              fmtGB(ramFor(altOff).gb) + " GB of host memory (incl. " + fmtGB(ramFor(altOff).reserveGB) +
+              " GB kept for Flame), and runs in fp8." +
+              (altOff == Offload::Disk ? "\n\n" + diskTimeText() : std::string(" Each chunk is a little slower.")) +
+              "\n\nYes: " +
+              (autoNode ? std::string("use it for this run (Precision is set to fp8) and process.")
+                        : "set this node to Memory " + std::string(kMemoryTierNames[int(alt)]) + " (Precision fp8) "
+                          "and process.") +
+              "\nNo: decide without it.";
           const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
-          LOGI("preflight: offload offered, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
+          LOGI("preflight: memory tier offered, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
           if (reply == OFX::Message::eMessageReplyYes) {
             switchTo = alt;
-            return Preflight::SwitchOffload;
+            return Preflight::SwitchTier;
           }
         }
       }
@@ -1305,7 +1388,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
       LOGW("preflight: GPU %.1f GB total, %.1f free; Flame holds %.1f GB, LTX worker %.1f GB, other apps %.1f GB (%s)",
            v.totalGB, v.freeGB, flame, reusable, others, list.c_str());
       std::string msg = "This clip may not fit in GPU memory.\n\nEstimated need: about " + fmtGB(need) +
-                        " GB (" + effectivePrecision(prec) + (offload != Offload::Off ? ", offload" : "") + ", " +
+                        " GB (" + effectivePrecision(prec) + ", Memory " + kMemoryTierNames[int(tier)] + ", " +
                         std::to_string(est.modelW) + "x" + std::to_string(est.modelH) + ", " +
                         std::to_string(est.modelFrames) + " frames per chunk).\nAvailable: " + fmtGB(available) +
                         " GB = " + fmtGB(v.freeGB) + " GB free";
@@ -1333,10 +1416,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
     std::snprintf(buf, sizeof buf,
                   "{\"estimate_gb\":%.2f,\"free_gb\":%.2f,\"total_gb\":%.2f,\"resident_gb\":%.2f,"
                   "\"reserve_gb\":%.2f,\"model_w\":%d,\"model_h\":%d,\"model_frames\":%d,\"nvml\":%s,"
-                  "\"warned\":%s,\"offload\":\"%s\",\"ram_need_gb\":%.2f,\"ram_available_gb\":%.2f,"
+                  "\"warned\":%s,\"memory\":\"%s\",\"offload\":\"%s\",\"ram_need_gb\":%.2f,\"ram_available_gb\":%.2f,"
                   "\"sim_vram_gb\":%.2f,\"sim_ram_gb\":%.2f,",
                   need, v.freeGB, v.totalGB, reusable, head, est.modelW, est.modelH, est.modelFrames,
-                  v.ok ? "true" : "false", warned ? "true" : "false", offloadArg(offload), ram.gb, ramAvailable,
+                  v.ok ? "true" : "false", warned ? "true" : "false", kMemoryTierKeys[int(tier)], offloadArg(offload),
+                  ram.gb, ramAvailable,
                   simV, simR);
     vramJson = std::string(buf) + "\"gpu\":" + jsonStr(v.name) + ",\"driver\":" + jsonStr(v.driver) + "}";
     return Preflight::Go;
@@ -1418,8 +1502,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
     int chunkMode = 0, mergeMode = 0;
     bool unload = true;
     double head = 0.0;
-    Offload offload = offloadMode();  // decision 82: Off on macOS
-    int prec = precisionIndex();      // fp8 with offload
+    const MemoryTier nodeTier = memoryTier();  // decision 82: Fast on macOS
+    MemoryTier tier = nodeTier;
+    Offload offload = Offload::Off;
+    const bool diskOK = diskOffloadAllowed(cfg, LTXAG_DEV_BUILD);
+    int prec = precisionIndex();  // fp8 with Balanced / Low Memory
     if (kMps && prec == 1)  // decision 34: no silent downgrade
       return error("fp8 is not available on Apple Silicon (MPS has no fp8 type): set Precision to bf16.");
     unload_->getValue(unload);
@@ -1432,8 +1519,20 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const int planHold = hold == 0 ? kAutoMaxHold : hold;
     int sizeIdx = 0, overlap = 0, modelFrames = 0;
     std::vector<Chunk> chunks;
+    // Decision 82: Memory Auto picks the tier now, from the free GPU memory, the host RAM and the crop.
+    if (nodeTier == MemoryTier::Auto) {
+      tier = pickAutoTier(chunkMode, prec == 1, roi.box.w, roi.box.h, n, unload, head, planHold, diskOK);
+      if (offloadTier(tier) && prec == 0) {
+        // Offloading runs fp8: a bf16 node is not switched silently (34); the preflight offers it.
+        LOGI("memory auto: %s fits but needs fp8 (Precision is bf16): GPU-only, the preflight asks",
+             kMemoryTierNames[int(tier)]);
+        tier = MemoryTier::Fast;
+      }
+      LOGI("memory auto -> %s", kMemoryTierNames[int(tier)]);
+    }
+    offload = offloadFor(tier, n, roi.box.w, roi.box.h, diskOK);
     auto plan = [&] {
-      sizeIdx = chooseChunkSize(chunkMode, prec == 1, offload, roi.box.w, roi.box.h, n, !unload, head, planHold);
+      sizeIdx = chooseChunkSize(chunkMode, prec == 1, tier, offload, roi.box.w, roi.box.h, n, !unload, head, planHold);
       overlap = hold == 0 ? kSizeOverlap[sizeIdx] : heldOverlap(sizeIdx, hold);
       chunks.clear();
       modelFrames = std::min(kSizeLen[sizeIdx], heldModelFrames(n, planHold));
@@ -1442,25 +1541,28 @@ class AlphaGenEffect : public OFX::ImageEffect {
         modelFrames = 0;
         for (auto& c : chunks) c.hold = hold, modelFrames = std::max(modelFrames, heldModelFrames(c.len, hold));
       }
-      LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s; offload %s",
+      LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s; memory %s, offload %s",
            kChunkSizeNames[chunkMode], kSizeLen[sizeIdx], overlap,
-           kFrameHoldNames[std::min(4, std::max(0, frameHoldIndex()))], kMergeNames[mergeMode], offloadArg(offload));
+           kFrameHoldNames[std::min(4, std::max(0, frameHoldIndex()))], kMergeNames[mergeMode],
+           kMemoryTierKeys[int(tier)], offloadArg(offload));
     };
     plan();
     std::string vramJson;
-    Offload switchTo = Offload::Off;
-    Preflight pf = preflight(modelFrames, roi.box.w, roi.box.h, n, offload, switchTo, vramJson);
-    if (pf == Preflight::SwitchOffload) {
-      // Decision 82: the user said Yes to offload. The node shows it (Offload, Precision fp8 and
-      // disabled), so render's cache key and later runs match this one.
-      LOGI("process: the user chose offload %s for this node; planning again", offloadArg(switchTo));
-      offload_->setValue(int(switchTo));
+    MemoryTier switchTo = MemoryTier::Fast;
+    Preflight pf = preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, switchTo, vramJson);
+    if (pf == Preflight::SwitchTier) {
+      // Decision 82: the user said Yes to an offloading tier. The node shows it (an explicit tier on the
+      // node, Auto stays Auto; Precision fp8), so render's cache key and later runs match this one.
+      LOGI("process: the user chose memory %s%s; planning again", kMemoryTierNames[int(switchTo)],
+           nodeTier == MemoryTier::Auto ? " for this run (node stays Auto)" : " for this node");
+      if (nodeTier != MemoryTier::Auto) memory_->setValue(int(switchTo));
       setPrecisionIfChanged(1);
       refreshSetupUi();
-      offload = switchTo;
+      tier = switchTo;
+      offload = offloadFor(tier, n, roi.box.w, roi.box.h, diskOK);
       prec = 1;
       plan();
-      pf = preflight(modelFrames, roi.box.w, roi.box.h, n, offload, switchTo, vramJson);
+      pf = preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, switchTo, vramJson);
     }
     if (pf != Preflight::Go) return;
     if (prep_ && prep_->cancelled()) return prepCancelled();
@@ -1621,7 +1723,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     }
     js
        << ",\"seconds\":" << seconds << ",\"simulate\":" << jsonStr(kSimulations[sim])
-       << ",\"precision\":" << jsonStr(effectivePrecision(prec)) << ",\"offload\":" << jsonStr(offloadArg(offload))
+       << ",\"precision\":" << jsonStr(effectivePrecision(prec)) << ",\"memory\":" << jsonStr(kMemoryTierKeys[int(tier)])
+       << ",\"offload\":" << jsonStr(offloadArg(offload))
        << ",\"sim_vram_gb\":" << simVramGB() << ",\"sim_ram_gb\":" << simRamGB() << ",\"vram\":" << vramJson
        << ",\"flame_pid\":" << getpid()
        << ",\"title\":" << jsonStr("LTX Alpha Gen - " + std::to_string(n) + " frames") << "}";
@@ -1797,19 +1900,22 @@ class AlphaGenEffect : public OFX::ImageEffect {
   }
 
   void saveAsDefault() {
-    int prec = 0;
+    int prec = 0, mem = 0;
     double head = 0.0;
     bool unl = true;
     precision_->getValue(prec);
     headroom_->getValue(head);
     unload_->getValue(unl);
+    memory_->getValue(mem);
+    mem = std::min(std::max(mem, 0), kMemoryTiers - 1);
     UserConfig cfg = loadUserConfig();
     cfg["precision"] = kPrecisions[prec];
     cfg["headroom_gb"] = fmtGB(head);
     cfg["unload"] = unl ? "1" : "0";
+    cfg["memory"] = kMemoryTierKeys[mem];  // decision 82
     const bool ok = saveUserConfig(cfg);
-    LOGI("saveAsDefault: %s precision=%s headroom=%.1f unload=%d", ok ? "ok" : "FAILED",
-         kPrecisions[prec], head, int(unl));
+    LOGI("saveAsDefault: %s precision=%s headroom=%.1f unload=%d memory=%s", ok ? "ok" : "FAILED",
+         kPrecisions[prec], head, int(unl), kMemoryTierKeys[mem]);
     sendMessage(OFX::Message::eMessageMessage, "",
                 ok ? "Saved as your default for new LTX Alpha Gen nodes."
                    : "Could not write " + userConfigPath());
@@ -1899,7 +2005,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::Clip* dst_;
   OFX::ChoiceParam* chunkSize_;
   OFX::ChoiceParam* frameHold_;
-  OFX::ChoiceParam* offload_;
+  OFX::ChoiceParam* memory_;
+  OFX::ChoiceParam* legacyOffload_;
   OFX::ChoiceParam* merge_;
   OFX::IntParam* roiMargin_;
   OFX::BooleanParam* roiMask_;
@@ -2129,7 +2236,7 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     head->setDefault(d.headroomGB);
     place(*head, gPerf);
     place(*button(kPSaveDefault, "Save Default",
-                  "Use this column's values for every new LTX Alpha Gen node."),
+                  "Use this column's values and the Memory setting for every new LTX Alpha Gen node."),
           gPerf);
 
     // --- Chunking (4 rows; decisions 61, 62) ---
@@ -2191,7 +2298,7 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     // Chunking, ROI, Cache, Motion), so Licence/Models overflow to tab 2, which Flame names after
     // the next page ("Setup"). It took over the spacer column, and keeps its Version label, so a
     // test in Flame shows which build is loaded.
-    // Decision 82: Offload joined this column (5 rows: 2 + 2 + 1), the only one with room left.
+    // Decision 82: Memory joined this column (5 rows: 2 + 2 + 1), the only one with room left.
     auto* gMotion = group("grpMotion", "Motion, Memory", main);
     auto* hold = labelled(desc.defineChoiceParam(kPFrameHold), "Frame Hold",
                           "For fast motion. The model packs 8 frames into one step, so motion "
@@ -2202,18 +2309,21 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     for (const char* c : kFrameHoldNames) hold->appendOption(c);
     hold->setDefault(0);
     place(*hold, gMotion);
-    // Decision 82: defined in release builds too; index stored, Off (0) = the behaviour before 82.
-    auto* off = labelled(desc.defineChoiceParam(kPOffload), "Offload",
-                         kMps ? "Weight offload is for NVIDIA GPUs only; not used on this Mac."
-                              : "For GPUs with little memory. RAM: the model's weights stay in this "
-                                "computer's memory (about 27 GB pinned, 34 GB while loading) and stream to the GPU; Disk: "
-                                "they are read from the model file on demand. Each chunk is slower, so "
-                                "Chunk Size Auto takes the longest that fits. fp8 only: Precision is "
-                                "set to fp8.");
-    for (const char* o : kOffloadNames) off->appendOption(o);
-    off->setDefault(0);
-    off->setEvaluateOnChange(false);
-    place(*off, gMotion);
+    // Decision 82 (ofx/MEMORY.md): index stored; default Auto. Labels name the GPU each tier suits.
+    auto* mem = labelled(desc.defineChoiceParam(kPMemory), "Memory",
+                         kMps ? "Memory tiers are for NVIDIA GPUs; on this Mac the model always runs on the GPU."
+                              : "How the model uses GPU memory. Auto: picks Fast, Balanced or Low Memory "
+                                "at Process from the free GPU memory, this computer's RAM and the clip "
+                                "size (the log says which and why). Fast: the whole model on the GPU, "
+                                "your Precision. Balanced: fp8, the model's weights stay in this "
+                                "computer's RAM (about 27 GB, 34 GB while loading) and stream to the GPU; "
+                                "large chunks, nearly as fast. Low Memory: as Balanced, but the weights "
+                                "also leave the GPU while each chunk is decoded; for 8-16 GB cards, "
+                                "short chunks. Balanced and Low Memory set Precision to fp8.");
+    for (const char* o : kMemoryTierNames) mem->appendOption(o);
+    mem->setDefault(int(MemoryTier::Auto));
+    mem->setEvaluateOnChange(false);
+    place(*mem, gMotion);
     place(*label("version", "Version", LTXAG_VERSION " (" LTXAG_GIT ")"), gMotion);
 
     // --- Licence (5 rows, per user) ---
@@ -2312,6 +2422,11 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     legacy->setDefault(0);
     legacy->setIsSecret(true);
     legacy->setEvaluateOnChange(false);
+    auto* legacyOff = desc.defineChoiceParam(kPOffload);  // the unreleased Offload (82; saved setups load)
+    for (const char* o : kOffloadNames) legacyOff->appendOption(o);
+    legacyOff->setDefault(0);
+    legacyOff->setIsSecret(true);
+    legacyOff->setEvaluateOnChange(false);
     auto* roist = desc.defineStringParam(kPRoiState);
     roist->setDefault("");
     roist->setIsSecret(true);

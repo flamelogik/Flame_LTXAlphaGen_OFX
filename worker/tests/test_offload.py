@@ -41,7 +41,8 @@ class OffloadModeTest(unittest.TestCase):
         self.assertIn("CUDA only", said[-1])
 
     def test_request_matches_restarts_on_offload_or_cap(self):
-        a = types.SimpleNamespace(precision="fp8", model_dir="/m", offload="ram", sim_vram_gb=0.0)
+        a = types.SimpleNamespace(precision="fp8", model_dir="/m", offload="ram", sim_vram_gb=0.0,
+                                  rebuild_transformer=False)
         req = {"precision": "fp8", "model_dir": "/m", "offload": "ram"}
         self.assertTrue(ltx_worker.request_matches(req, a))
         self.assertFalse(ltx_worker.request_matches({**req, "offload": "disk"}, a))
@@ -49,8 +50,55 @@ class OffloadModeTest(unittest.TestCase):
         self.assertFalse(ltx_worker.request_matches({**req, "sim_vram_gb": 12.0}, a))
         self.assertFalse(ltx_worker.request_matches({**req, "precision": "bf16"}, a))
         # Requests from before 82 (no offload key) mean "off".
-        off = types.SimpleNamespace(precision="fp8", model_dir="/m", offload="off", sim_vram_gb=0.0)
+        off = types.SimpleNamespace(precision="fp8", model_dir="/m", offload="off", sim_vram_gb=0.0,
+                                    rebuild_transformer=True)
         self.assertTrue(ltx_worker.request_matches({"precision": "fp8", "model_dir": "/m"}, off))
+        # Low Memory (82) needs a server that rebuilds per chunk; a keeping server restarts.
+        self.assertFalse(ltx_worker.request_matches({**req, "rebuild_transformer": True}, a))
+        self.assertTrue(ltx_worker.request_matches({**req, "rebuild_transformer": False}, a))
+
+    def _engine(self, refuse_default: bool, native: bool = False):
+        calls, said = [], []
+
+        def stream_chunks(**kw):
+            calls.append(kw)
+            if refuse_default and "tiling_config" not in kw:
+                raise ValueError(ltx_worker.NO_DECODE_TILE + " under the memory budget: ...")
+            return iter(["chunk"]), 33, kw.get("tiling_config")
+
+        tile = types.SimpleNamespace(frames=types.SimpleNamespace(tile_size=40), height=types.SimpleNamespace(
+            tile_size=544), width=types.SimpleNamespace(tile_size=960))
+        eng = types.SimpleNamespace(pipeline=types.SimpleNamespace(stream_chunks=stream_chunks),
+                                    native_decode_plan=native, accel=types.SimpleNamespace(free_gb=lambda: 9.5),
+                                    native_decode_tiling=lambda w, h, f: calls.append(("plan", w, h, f)) or tile)
+        return eng, calls, said, tile
+
+    def test_decode_plan_default_untouched(self):
+        # A run that fits upstream's default plan gets exactly the old call: no tiling_config (GPU-only
+        # mattes stay bit-identical).
+        eng, calls, said, _ = self._engine(refuse_default=False)
+        ltx_worker.Engine.stream(eng, {"height": 2176, "width": 3840}, 1920, 1088, 33, "chunk 1/1",
+                                 lambda *p: said.append(p))
+        self.assertEqual(calls, [{"height": 2176, "width": 3840}])
+        self.assertEqual(said, [])
+
+    def test_decode_plan_native_fallback(self):
+        eng, calls, said, tile = self._engine(refuse_default=True)
+        ltx_worker.Engine.stream(eng, {"height": 2176, "width": 3840}, 1920, 1088, 33, "chunk 1/1",
+                                 lambda *p: said.append(" ".join(map(str, p))))
+        self.assertEqual(calls[1], ("plan", 1920, 1088, 33))  # planned for the native size
+        self.assertIs(calls[2]["tiling_config"], tile)
+        self.assertEqual(calls[2]["height"], 2176)  # the request itself is unchanged
+        self.assertIn("planned for the native 1920x1088", said[0])
+        # Other ValueErrors are not swallowed.
+        eng.pipeline.stream_chunks = lambda **kw: (_ for _ in ()).throw(ValueError("something else"))
+        with self.assertRaises(ValueError):
+            ltx_worker.Engine.stream(eng, {}, 1, 1, 9, "c", lambda *p: None)
+        # A/B flag: the native plan from the start.
+        eng, calls, said, tile = self._engine(refuse_default=False, native=True)
+        ltx_worker.Engine.stream(eng, {}, 640, 352, 33, "c", lambda *p: None)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[1]["tiling_config"], tile)
 
     def test_sim_vram_from_env(self):
         with mock.patch.dict(os.environ, {"LTXAG_SIM_VRAM_GB": "12"}):

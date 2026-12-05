@@ -15,6 +15,31 @@ const char* offloadArg(Offload o) {
   }
 }
 
+const char* const kMemoryTierNames[kMemoryTiers] = {"Auto", "Fast (32 GB+)", "Balanced (16-32 GB)",
+                                                    "Low Memory (8-16 GB)"};
+const char* const kMemoryTierKeys[kMemoryTiers] = {"auto", "fast", "balanced", "low"};
+
+MemoryTier memoryTierFromKey(const std::string& key) {
+  for (int i = 0; i < kMemoryTiers; ++i)
+    if (key == kMemoryTierKeys[i]) return MemoryTier(i);
+  return MemoryTier::Auto;
+}
+
+Offload offloadForTier(MemoryTier t, bool ramFitsHost, bool diskAllowed) {
+  switch (t) {
+    case MemoryTier::Balanced: return Offload::Ram;
+    case MemoryTier::Low: return !ramFitsHost && diskAllowed ? Offload::Disk : Offload::Ram;
+    default: return Offload::Off;
+  }
+}
+
+bool diskOffloadAllowed(const UserConfig& cfg, bool devBuild) {
+  const char* e = std::getenv("LTXAG_OFFLOAD_DISK");
+  if (e && *e) return std::string(e) == "1";
+  if (cfg.count("offload_disk")) return cfg.at("offload_disk") == "1";
+  return devBuild;
+}
+
 namespace {
 // Measured with tools/offload_measure.sh (fp8, RTX PRO 6000, worker RssAnon, ofx/CLAUDE.md 82):
 // GPU-only worker 720p 33/73/145 2.7/3.7/6.5 GB, HD 2.9/8.2/14.6; RAM mode adds 27 GB pinned

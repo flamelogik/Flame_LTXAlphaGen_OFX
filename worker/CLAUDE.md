@@ -199,11 +199,33 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   under 14.5), 720p × 145 and HD × 33 are refused. **The floor is the planner's**, not the run: it budgets the
   2× width/height the worker requests (stage 1 native) though the decode is native, and needs free (cap minus
   torch reserved) ≥ 720p 9.3/12.1/13.6, HD 16.8/22.8/26.1 GB at 33/73/145 (`tools/vae_planner_floor.py`, bisected on the CPU with
-  `tiling_config_for_vae(free_bytes=)`, `utils/helpers.py:150`; linear in Mpx per frame count, table in
-  `vram_estimate.cpp`). Unmeasured A/B, needs a decision: pass `tiling_config` planned for the native size
-  (HD 33 floor 6.6 GB, so HD on 16 GB cards); changes the tiles, so GPU-only mattes change slightly too.
-  GPU-only with Unload off is affected as well: the kept transformer (~23 GB) counts against the free memory
-  at a chunk's start, so a 48 GB card has ~23 GB for the floor (HD × 73 needs 22.8).
+  `tiling_config_for_vae(free_bytes=)`, `utils/helpers.py:150`; linear in Mpx per frame count).
+  (Numbers above: before the native-plan fallback below.)
+- **Native decode plan (fallback, 2026-12-05).** `Engine.stream` calls `stream_chunks` as before; only if upstream's
+  default plan refuses (`NO_DECODE_TILE`, raised in its set-up, `ic_lora.py:486`, before any denoising) it plans
+  again for the native size with the same call upstream makes (`tiling_config_for_vae(vae, height=hp, width=wp,
+  num_frames, diffvae_optimization, device)`, `helpers.py:150`) and passes the `TileSizeConfig` as
+  `stream_chunks(tiling_config=)` (`ic_lora.py:682`; a concrete config is only validated against the VAE grid,
+  `helpers.py:228`, `tiling.py:846`). Every run that fitted the default plan makes the identical call: GPU-only HD
+  × 33 old vs new code bit-identical (A/B). Native floor: 720p 33/73 4.8/5.4, HD 33/73/145 6.6/8.1/9.1 GB
+  (`vae_planner_floor.py --native`). `--native-decode-plan` (A/B only) skips the default plan.
+- **A/B** (2026-12-05, RTX PRO 6000, fp8, one chunk, torch caps; `tools/offload_measure.sh`; peak = nvidia-smi):
+
+  | Clip, mode, cap | Plan | Decode | Peak GPU | Matte vs uncapped (mean / p99 / max) |
+  |---|---|---|---|---|
+  | HD × 33 RAM, none | default = native (1 tile, identical) | 5.7 s | 12.7 GB | - |
+  | HD × 33 RAM, 16 GB | native (default refused) | 7.1 s | 9.9 GB | 0.00066 / 0.0024 / 0.90 |
+  | HD × 33 RAM, 12 GB | native | 7.9 s | 9.9 GB | 0.00065 / 0.0024 / 0.97 |
+  | HD × 33 RAM rebuilt, 10 / 8 GB | native | 9.6 / 11.7 s | 9.1 / 7.6 GB | (8 GB) 0.00064 / 0.0024 / 0.95 |
+  | 720p × 33 RAM, 12 GB | default / native forced | 4.6 / 3.2 s | 5.4 / 6.1 GB | 0.00078 / 0.0033 / 0.93 vs 0.00079 / 0.0033 / 0.98 |
+  | 720p × 73 RAM, 12 GB; HD × 73 RAM, 16 GB | native | 6.8 / 17.0 s | 9.7 / 16.0 GB | runs (were refused) |
+
+  Differences vs uncapped are what any change of the decode tiles gives (0.1-0.2 % of pixels > 0.1, isolated;
+  default vs native under the same cap: the same size); error vs the synthetic truth unchanged (HD 0.0033,
+  720p 0.0034). Not run: HD × 73 under 12 GB / 10 GB (OOM in the reference encode, 2.3 GB), 720p × 145 under
+  10, HD × 145 under 16 or 24 (OOM before the denoise), so those need more than the floor. GPU-only, HD × 73,
+  transformer kept, 32 GB cap: ran (28.0 GB peak allocated). With the wrapper kept, HD 2 × 33 under 8 GB:
+  chunk 2 refused even natively (2.4 GB held); rebuilt per chunk: both ran. That is Low Memory (`ofx/MEMORY.md`).
 
 ## Merge (decision 62, Flow Warp)
 

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #include "chunk_plan.h"
 #include "offload.h"
@@ -20,10 +21,11 @@ static void check(bool ok, const char* what) {
 static bool near(double a, double b, double tol = 0.01) { return std::fabs(a - b) <= tol; }
 
 // The plugin's Auto rule (chooseChunkSize) on given numbers.
-static int autoSize(bool offload, int w, int h, int frames, double available) {
+static int autoSize(bool offload, int w, int h, int frames, double available, bool low = false) {
   for (int s = 0; s < kChunkSizes; ++s) {
     const int f = std::min(kSizeLen[s], frames);
-    const double need = offload ? estimateVramNeedOffload(w, h, f).gb : estimateVramNeed(true, w, h, f, false).gb;
+    const double need =
+        offload ? estimateVramNeedOffload(w, h, f, low).gb : estimateVramNeed(true, w, h, f, false).gb;
     if (need <= available) return s;
   }
   return kChunkSizes - 1;
@@ -90,20 +92,62 @@ int main() {
   // offload the longest that fits is chosen.
   check(estimateVramNeed(true, 1280, 720, 33, false).gb > 14.5, "16 GB: GPU-only 720p Quarter does not fit");
   const int s720 = autoSize(true, 1280, 720, 155, 14.5);
-  std::printf("16 GB card, 720p x 155 with offload: Auto -> %d frames\n", kSizeLen[s720]);
-  check(s720 == 2, "16 GB card, 720p with offload: Quarter (33)");
-  check(autoSize(true, 1280, 720, 155, 17.0) == 1, "720p, 17 GB available: Half (73)");
-  check(estimateVramNeedOffload(1920, 1080, 33).gb > 16.0, "HD with offload needs more than a 16 GB card");
+  std::printf("16 GB card, 720p x 155 Balanced: Auto -> %d frames\n", kSizeLen[s720]);
+  check(s720 == 1, "16 GB card, 720p Balanced: Half (73)");
+  check(autoSize(true, 1280, 720, 155, 13.0) == 2, "720p, 13 GB available: Quarter (33)");
+  check(autoSize(true, 1920, 1080, 155, 14.5) == 2, "16 GB card, HD Balanced: Quarter (with the native decode plan)");
 
-  // The decode planner's free-memory floor (bisected upstream planner) against the capped runs:
-  // 720p x 33 ran under 12 GB, 720p x 73 failed there with ~10 GB free at its start and ran under
-  // 14.5 and 16 GB; HD x 33 failed under 16 GB (nothing held yet).
+  // Low Memory: the least a chunk ran with under torch caps (A/B 2026-12-05, RAM offload, fp8): HD x 33
+  // ran under 8 GB (7.6 GB on the card), HD x 73 under 16 but not 12, 720p x 145 not under 10. The
+  // estimate stays above every run that worked and above the caps that failed.
+  const double lowHDq = estimateVramNeedOffload(1920, 1080, 33, true).gb;
+  const double lowHDh = estimateVramNeedOffload(1920, 1080, 73, true).gb;
+  const double low720q = estimateVramNeedOffload(1280, 720, 33, true).gb;
+  std::printf("Low Memory need: 720p 33 %.1f, HD 33 %.1f, HD 73 %.1f, 720p 145 %.1f, HD 145 %.1f GB\n", low720q, lowHDq,
+              lowHDh, estimateVramNeedOffload(1280, 720, 145, true).gb, estimateVramNeedOffload(1920, 1080, 145, true).gb);
+  check(lowHDq > 7.6 && lowHDq < 10.5, "Low HD x 33: above the 7.6 GB measured, a 10 GB card");
+  check(lowHDh > 12.7 && lowHDh < 17.5, "Low HD x 73: between the failed 12 GB and the passed 16 GB cap");
+  check(estimateVramNeedOffload(1280, 720, 145, true).gb > 10.7, "Low 720p x 145: above the failed 10 GB cap");
+  check(low720q < 8.0, "Low 720p x 33 fits an 8 GB card");
+  check(lowHDq < estimateVramNeedOffload(1920, 1080, 33).gb, "Low Memory needs less than Balanced");
+  check(autoSize(true, 1920, 1080, 155, 9.5, true) == 2 && autoSize(true, 1920, 1080, 155, 9.5) == 2 &&
+            estimateVramNeedOffload(1920, 1080, 33).gb > 9.5,
+        "10 GB card, HD: only Low Memory fits (Quarter)");
+
+  // The decode planner's free-memory floor for the native size (the worker's fallback plan; bisected
+  // upstream planner, tools/vae_planner_floor.py --native): 720p 33 4.76, 720p 73 5.44, HD 33 6.61,
+  // HD 145 9.05 GB (the default 2x plan wanted 9.3 / 12.1 / 16.8 / 26.1).
   const double p720q = decodePlannerFreeGB(1280, 720, 33), p720h = decodePlannerFreeGB(1280, 720, 73);
-  const double pHDq = decodePlannerFreeGB(1920, 1080, 33);
-  std::printf("planner floor: 720p 33 %.2f, 720p 73 %.2f, HD 33 %.2f GB\n", p720q, p720h, pHDq);
-  check(near(p720q, 9.34, 0.1) && pHDq > 16.0 && pHDq < 17.0, "planner floor matches the bisection");
-  check(p720h > 10.0 && p720h < 14.0, "720p x 73 floor between the failed and the passed cap");
+  const double pHDq = decodePlannerFreeGB(1920, 1080, 33), pHDf = decodePlannerFreeGB(1920, 1080, 145);
+  std::printf("planner floor: 720p 33 %.2f, 720p 73 %.2f, HD 33 %.2f, HD 145 %.2f GB\n", p720q, p720h, pHDq, pHDf);
+  check(near(p720q, 4.76, 0.1) && near(p720h, 5.44, 0.1) && near(pHDq, 6.61, 0.1) && near(pHDf, 9.05, 0.15),
+        "planner floor matches the native bisection");
   check(decodePlannerFreeGB(1280, 720, 41) == decodePlannerFreeGB(1280, 720, 49), "between rows: the next row");
+
+  // Memory tiers: names, keys, the offload each tier runs, the Disk flag.
+  check(std::string(kMemoryTierNames[0]) == "Auto" && std::string(kMemoryTierNames[1]) == "Fast (32 GB+)" &&
+            std::string(kMemoryTierNames[2]) == "Balanced (16-32 GB)" &&
+            std::string(kMemoryTierNames[3]) == "Low Memory (8-16 GB)",
+        "tier labels");
+  check(memoryTierFromKey("low") == MemoryTier::Low && memoryTierFromKey("balanced") == MemoryTier::Balanced &&
+            memoryTierFromKey("fast") == MemoryTier::Fast && memoryTierFromKey("junk") == MemoryTier::Auto,
+        "tier keys round-trip, unknown = Auto");
+  check(offloadForTier(MemoryTier::Fast, false, true) == Offload::Off &&
+            offloadForTier(MemoryTier::Balanced, false, true) == Offload::Ram &&
+            offloadForTier(MemoryTier::Low, true, true) == Offload::Ram &&
+            offloadForTier(MemoryTier::Low, false, true) == Offload::Disk &&
+            offloadForTier(MemoryTier::Low, false, false) == Offload::Ram,
+        "Fast GPU-only, Balanced RAM, Low RAM or (RAM short, Disk allowed) Disk; never Disk without the flag");
+  unsetenv("LTXAG_OFFLOAD_DISK");
+  UserConfig flag;
+  check(!diskOffloadAllowed(flag, false) && diskOffloadAllowed(flag, true), "Disk: off in release, on in dev builds");
+  flag["offload_disk"] = "1";
+  check(diskOffloadAllowed(flag, false), "config offload_disk=1 turns it on");
+  setenv("LTXAG_OFFLOAD_DISK", "0", 1);
+  check(!diskOffloadAllowed(flag, true), "LTXAG_OFFLOAD_DISK=0 wins, even in a dev build");
+  setenv("LTXAG_OFFLOAD_DISK", "1", 1);
+  check(diskOffloadAllowed(UserConfig{}, false), "LTXAG_OFFLOAD_DISK=1 turns it on");
+  unsetenv("LTXAG_OFFLOAD_DISK");
   check(autoSize(true, 1920, 1080, 145, 1000.0) == 0, "plenty of memory: Full");
   check(autoSize(true, 1920, 1080, 145, 0.5) == kChunkSizes - 1, "nothing fits: the smallest");
 
