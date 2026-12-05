@@ -80,10 +80,6 @@ overlay of the matte, and the matte output has the matte. In Bypass both outputs
 14. The output is cached locally to avoid re-running the model. If you're done you 
 may want to use the 'Purge Cache' button to purge those files. 
 
-The screenshots below are from an earlier version: the tabs now have a **GPU Memory** and a
-**Motion** column, and VRAM Reserve and Save Default moved to the Setup tab (see
-[Controls](#controls)).
-
 The Alpha Gen tab:
 
 ![The Alpha Gen tab in Flame](docs/LTX_OFX_page1.png)
