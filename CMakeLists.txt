@@ -67,7 +67,7 @@ else()
 endif()
 
 # Pure logic, shared with the unit tests.
-add_library(ltxag_core STATIC ofx/src/chunk_plan.cpp ofx/src/vram_estimate.cpp ofx/src/roi.cpp ofx/src/motion.cpp
+add_library(ltxag_core STATIC ofx/src/chunk_plan.cpp ofx/src/vram_estimate.cpp ofx/src/offload.cpp ofx/src/roi.cpp ofx/src/motion.cpp
   ofx/src/prep_status.cpp)
 target_include_directories(ltxag_core PUBLIC ofx/src)
 
@@ -180,6 +180,10 @@ add_test(NAME marker_log COMMAND test_marker_log)
 add_executable(test_vram_estimate ofx/tests/test_vram_estimate.cpp)
 target_link_libraries(test_vram_estimate PRIVATE ltxag_core)
 add_test(NAME vram_estimate COMMAND test_vram_estimate)
+
+add_executable(test_offload ofx/tests/test_offload.cpp)
+target_link_libraries(test_offload PRIVATE ltxag_core)
+add_test(NAME offload COMMAND test_offload)
 
 add_executable(test_motion ofx/tests/test_motion.cpp)
 target_link_libraries(test_motion PRIVATE ltxag_core)

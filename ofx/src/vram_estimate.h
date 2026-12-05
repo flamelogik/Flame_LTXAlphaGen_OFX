@@ -30,4 +30,11 @@ struct VramNeed {
 VramNeed estimateVramNeed(bool fp8, int width, int height, int framesInLargestChunk,
                           bool residentTransformer, bool mps = false);
 
+// Weight offload (decision 82; CUDA, fp8): the transformer blocks stream through two GPU slots,
+// so the transformer's share is small and fixed; activations, the reference encode and the VAE
+// decode remain. Fitted to tools/offload_measure.sh runs (ofx/CLAUDE.md 82). The kept
+// (resident) streaming wrapper holds only the non-block weights and the slots, so one formula
+// covers both.
+VramNeed estimateVramNeedOffload(int width, int height, int framesInLargestChunk);
+
 }  // namespace ltxag

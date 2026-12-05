@@ -36,6 +36,7 @@
 #include "cache.h"
 #include "chunk_plan.h"
 #include "motion.h"
+#include "offload.h"
 #include "env_info.h"
 #include "half.h"
 #include "log.h"
@@ -132,8 +133,9 @@ constexpr const char* kPCollectLogs = "collectLogs";
 // [Chunking]
 constexpr const char* kPChunkSize = "chunkSize";
 constexpr const char* kPMerge = "mergeMode";
-// [Motion]
+// [Motion, Memory]
 constexpr const char* kPFrameHold = "frameHold";
+constexpr const char* kPOffload = "offload";  // decision 82: Off / RAM / Disk (offload.h)
 // [ROI]
 constexpr const char* kPRoiMargin = "roiMargin";
 constexpr const char* kPRoiMask = "roiMaskOutside";
@@ -281,9 +283,17 @@ std::string effectivePrecision(int prec) {
   return kPrecisions[prec];
 }
 
+// Decision 82 diagnostics: $LTXAG_SIM_VRAM_GB / $LTXAG_SIM_RAM_GB, else the user-config keys
+// sim_vram_gb / sim_ram_gb: GPU and host memory as on a smaller machine, for preflight, Auto
+// chunk size and the defaults (the worker caps itself too). Not for end users; logged loudly.
+double simVramGB() { return simSetting("LTXAG_SIM_VRAM_GB", loadUserConfig(), "sim_vram_gb"); }
+double simRamGB() { return simSetting("LTXAG_SIM_RAM_GB", loadUserConfig(), "sim_ram_gb"); }
+VramInfo vramView() { return simulateVram(queryVram(), simVramGB()); }
+HostRam ramView() { return simulateRam(queryHostRam(), simRamGB()); }
+
 Defaults computeDefaults() {
   Defaults d;
-  const VramInfo v = queryVram();
+  const VramInfo v = vramView();
   d.headroomGB = v.ok ? std::round(v.freeGB * 0.05 * 10.0) / 10.0 : 2.0;
   const double bf16Need =
       estimateVramNeed(false, kDefaultCheckW, kDefaultCheckH, kDefaultCheckFrames, false, kMps).gb;
@@ -423,6 +433,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     dst_ = fetchClip(kOfxImageEffectOutputClipName);
     chunkSize_ = fetchChoiceParam(kPChunkSize);
     frameHold_ = fetchChoiceParam(kPFrameHold);
+    offload_ = fetchChoiceParam(kPOffload);
     merge_ = fetchChoiceParam(kPMerge);
     roiMargin_ = fetchIntParam(kPRoiMargin);
     roiMask_ = fetchBooleanParam(kPRoiMask);
@@ -870,6 +881,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
   void handleParam(const std::string& name, double time) {
     if (name == kPProcess) {
       process(time);
+    } else if (name == kPOffload) {
+      // Decision 82: offload is fp8 only; the Precision shows it (fp8, disabled in
+      // refreshSetupUi) instead of a silent change at Process (34).
+      const Offload o = offloadMode();
+      if (o != Offload::Off) setPrecisionIfChanged(1);
+      LOGI("offload set to %s%s", kOffloadNames[int(o)], o != Offload::Off ? ": precision fp8" : "");
     } else if (name == kPPurgeNode) {
       purgeNode();
     } else if (name == kPSaveDefault) {
@@ -937,9 +954,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const bool closed = gateClosed();
     for (const char* p : {kPColourMode, kPProcess, kPShowMarker, kPPurgeNode, kPPrecision, kPUnload,
                           kPHeadroom, kPSaveDefault, kPChunkSize, kPMerge,
-                          kPRoiMargin, kPRoiMask, kPRoiLimit}) {
+                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPOffload}) {
+      // Decision 82: with offload the precision is fp8 and fixed; offload is CUDA only.
+      const bool on = !closed && !(!std::strcmp(p, kPPrecision) && offloadMode() != Offload::Off) &&
+                      !(!std::strcmp(p, kPOffload) && kMps);
       try {
-        getParam(p)->setEnabled(!closed);
+        getParam(p)->setEnabled(on);
       } catch (const std::exception& e) {
         LOGW("setEnabled(%s) FAILED: %s", p, e.what());
       }
@@ -974,6 +994,30 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return dummy;
   }
 
+  // Decision 82: the node's offload mode; always Off on macOS (CUDA only).
+  Offload offloadMode() {
+    int idx = 0;
+    offload_->getValue(idx);
+    return kMps ? Offload::Off : Offload(std::min(std::max(idx, 0), kOffloadModes - 1));
+  }
+
+  // The precision a run uses: fp8 whenever offload is on (82), else the Precision param.
+  int precisionIndex() {
+    int prec = 0;
+    precision_->getValue(prec);
+    return offloadMode() != Offload::Off ? 1 : prec;
+  }
+
+  void setPrecisionIfChanged(int v) {
+    try {
+      int cur = 0;
+      precision_->getValue(cur);
+      if (cur != v) precision_->setValue(v);
+    } catch (const std::exception& e) {
+      LOGW("setValue(precision) FAILED: %s", e.what());
+    }
+  }
+
   int frameHoldIndex() {
     int idx = 0;
     frameHold_->getValue(idx);
@@ -999,8 +1043,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   }
 
   std::string paramSignature(const RoiState* roiOverride = nullptr, const OFX::Image* img = nullptr) {
-    int prec = 0;
-    precision_->getValue(prec);
+    const int prec = precisionIndex();  // offload (82) is not in the key: same matte (ofx/CLAUDE.md)
     std::string sig = std::string("v1|cs=") + colourKey() + "|prec=" + effectivePrecision(prec) +
                       "|model=" + (useDummy() ? kDummyVersion : kModelVersion);
     // Decisions 74/75; Off = the old key. Auto: one key part per threshold version.
@@ -1111,45 +1154,139 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return std::atof(jsonField(info, "vram_gb").c_str());
   }
 
+  // Host memory held by a live resident worker (82): reused or restarted, so it counts as available.
+  double residentWorkerRamGB() {
+    const std::string info = readFile(workerSocket() + ".json");
+    if (info.empty() || !pidAlive(std::atoi(jsonField(info, "pid").c_str()))) return 0.0;
+    return std::atof(jsonField(info, "rss_gb").c_str());
+  }
+
+  // The estimated GPU need of a chunk: GPU-only (34/56) or with weight offload (82).
+  VramNeed vramNeed(bool fp8, Offload offload, int w, int h, int modelFrames, bool resident) {
+    return offload != Offload::Off ? estimateVramNeedOffload(w, h, modelFrames)
+                                   : estimateVramNeed(fp8, w, h, modelFrames, resident, kMps);
+  }
+
   // Decision 61: Auto takes the longest chunk size whose estimated need fits the available
   // memory, else the smallest. Without NVML it takes Full. The overlap goes with the size.
-  // With a Frame Hold (74) the model frames of a chunk are what counts.
-  int chooseChunkSize(int mode, bool fp8, int w, int h, int frames, bool resident, double head, int hold) {
+  // With a Frame Hold (74) the model frames of a chunk are what counts. With offload (82) every
+  // chunk streams all weights on every step, so the cost is per chunk: the longest that fits is
+  // also the fastest (the same rule, on the offload estimate).
+  int chooseChunkSize(int mode, bool fp8, Offload offload, int w, int h, int frames, bool resident, double head,
+                      int hold) {
     if (mode > 0) return mode - 1;
-    const VramInfo v = queryVram();
+    const VramInfo v = vramView();
     if (!v.ok) return 0;
     unsigned pid = 0;
     const double available = v.freeGB + residentWorkerGB(pid) - head;
     for (int s = 0; s < kChunkSizes; ++s) {
       const double need =
-          estimateVramNeed(fp8, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold), resident, kMps).gb;
-      LOGI("chunk size auto: %d frames/chunk needs %.1f GB, available %.1f GB", kSizeLen[s], need, available);
+          vramNeed(fp8, offload, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold), resident).gb;
+      LOGI("chunk size auto: %d frames/chunk needs %.1f GB%s, available %.1f GB", kSizeLen[s], need,
+           offload != Offload::Off ? " with offload" : "", available);
       if (need <= available) return s;
     }
     return kChunkSizes - 1;
   }
 
-  // modelFrames: of the largest chunk, holds included (74/75).
-  bool preflight(int modelFrames, int w, int h, std::string& vramJson) {
-    int prec = 0;
+  enum class Preflight { Go, Cancel, SwitchOffload };
+
+  // Asks a Yes/No question (56): true = go ahead. No answer from the host = go ahead with a
+  // footer warning.
+  bool ask(const std::string& msg, const std::string& footer) {
+    if (prep_) prep_->set(0.5, "Memory warning: answer the question in Flame", true);
+    const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
+    LOGI("preflight: question shown, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
+    if (reply == OFX::Message::eMessageReplyNo) return false;
+    if (reply != OFX::Message::eMessageReplyYes)
+      setPersistentMessage(OFX::Message::eMessageWarning, "", footer);
+    return true;
+  }
+
+  // modelFrames: of the largest chunk, holds included (74/75). clipFrames: all staged frames.
+  // SwitchOffload: the user accepted weight offload (`switchTo`) instead of a GPU-only run that
+  // may not fit (82); the caller sets the param and plans again.
+  Preflight preflight(int modelFrames, int w, int h, int clipFrames, Offload offload, Offload& switchTo,
+                      std::string& vramJson) {
+    const int prec = precisionIndex();
     double head = 0.0, simNeed = 0.0;
     bool unload = true;
-    precision_->getValue(prec);
     headroom_->getValue(head);
     unload_->getValue(unload);
     simNeed_->getValue(simNeed);
-    const VramNeed est = estimateVramNeed(prec == 1, w, h, modelFrames, !unload, kMps);
+    const double simV = simVramGB(), simR = simRamGB();
+    if (simV > 0.0 || simR > 0.0)
+      LOGI("preflight: SIMULATION ACTIVE (decision 82, diagnostic): GPU as %s GB, host RAM as %s GB",
+           simV > 0.0 ? fmtGB(simV).c_str() : "real", simR > 0.0 ? fmtGB(simR).c_str() : "real");
+    const VramNeed est = vramNeed(prec == 1, offload, w, h, modelFrames, !unload);
     const double need = simNeed > 0.0 ? simNeed : est.gb;
-    const VramInfo v = queryVram();
+    const VramInfo v = vramView();
     unsigned workerPid = 0;
     const double reusable = residentWorkerGB(workerPid);
     const double available = v.freeGB + reusable - head;
-    LOGI("preflight: %s %dx%d largest chunk %d model frames -> model %dx%dx%d, need %.1f GB%s; free %.1f + resident "
-         "%.1f - reserve %.1f = %.1f GB available (nvml %s)",
-         effectivePrecision(prec).c_str(), w, h, modelFrames, est.modelW, est.modelH, est.modelFrames, need,
-         simNeed > 0.0 ? " (simulated)" : "", v.freeGB, reusable, head, available, v.ok ? "ok" : "unavailable");
+    LOGI("preflight: %s offload %s %dx%d largest chunk %d model frames -> model %dx%dx%d, need %.1f GB%s; free %.1f + "
+         "resident %.1f - reserve %.1f = %.1f GB available (nvml %s)",
+         effectivePrecision(prec).c_str(), offloadArg(offload), w, h, modelFrames, est.modelW, est.modelH,
+         est.modelFrames, need, simNeed > 0.0 ? " (simulated)" : "", v.freeGB, reusable, head, available,
+         v.ok ? "ok" : "unavailable");
+
+    // Decision 82: pinned offload memory cannot be swapped; ask before it could starve Flame.
+    const HostRam hr = ramView();
+    const double ramResident = residentWorkerRamGB();
+    auto ramFor = [&](Offload o) { return estimateHostRam(o, clipFrames, w, h, hr.totalGB); };
+    const double ramAvailable = hr.availableGB + ramResident;
+    RamNeed ram;
+    if (offload != Offload::Off) {
+      ram = ramFor(offload);
+      LOGI("preflight: host RAM need %.1f GB (pinned %.1f, worker %.1f, staging %.1f, kept for Flame %.1f); "
+           "available %.1f + resident worker %.1f = %.1f of %.1f GB (%s)",
+           ram.gb, ram.pinnedGB, ram.workerGB, ram.stagingGB, ram.reserveGB, hr.availableGB, ramResident,
+           ramAvailable, hr.totalGB, hr.ok ? "ok" : "unavailable");
+      if (hr.ok && ram.gb > ramAvailable &&
+          !ask("Weight offload may not fit in this computer's memory.\n\nEstimated need: about " + fmtGB(ram.gb) +
+                   " GB = " + fmtGB(ram.pinnedGB) + " GB offloaded weights + " + fmtGB(ram.workerGB) +
+                   " GB worker + " + fmtGB(ram.stagingGB) + " GB staged frames + " + fmtGB(ram.reserveGB) +
+                   " GB kept for Flame.\nAvailable: " + fmtGB(ramAvailable) + " GB of " + fmtGB(hr.totalGB) +
+                   " GB.\n\nOffloaded weights are pinned: they cannot be swapped out, so Flame and other "
+                   "applications may slow down badly or be stopped by the system." +
+                   (offload == Offload::Ram ? " Offload Disk needs about " + fmtGB(ramFor(Offload::Ram).pinnedGB -
+                                                                            ramFor(Offload::Disk).pinnedGB) +
+                                                  " GB less."
+                                            : std::string()) +
+                   "\n\nProcess anyway?",
+               "Processing although weight offload may not fit in memory (need ~" + fmtGB(ram.gb) + " GB, available " +
+                   fmtGB(ramAvailable) + " GB)."))
+        return Preflight::Cancel;
+    }
+
     bool warned = false;
     if (v.ok && need > available) {
+      // Decision 82: GPU-only does not fit but offload would: offer it, never switch silently.
+      // RAM first (faster), Disk if only that fits the host memory.
+      if (offload == Offload::Off && !kMps && simNeed <= 0.0) {
+        const VramNeed offEst = estimateVramNeedOffload(w, h, modelFrames);
+        Offload alt = Offload::Off;
+        for (Offload o : {Offload::Ram, Offload::Disk})
+          if (alt == Offload::Off && offEst.gb <= available && (!hr.ok || ramFor(o).gb <= ramAvailable)) alt = o;
+        LOGI("preflight: GPU-only needs %.1f > %.1f GB; offload needs %.1f GB GPU -> offer %s", need, available,
+             offEst.gb, offloadArg(alt));
+        if (alt != Offload::Off) {
+          if (prep_) prep_->set(0.5, "Memory warning: answer the question in Flame", true);
+          const std::string msg =
+              "This clip may not fit in GPU memory: about " + fmtGB(need) + " GB needed, " + fmtGB(available) +
+              " GB available.\n\nWith weight offload to " + (alt == Offload::Ram ? "RAM" : "disk") +
+              " it needs about " + fmtGB(offEst.gb) + " GB of GPU memory and " + fmtGB(ramFor(alt).gb) +
+              " GB of host memory (incl. " + fmtGB(ramFor(alt).reserveGB) +
+              " GB kept for Flame), but each chunk is slower.\n\nYes: set this node to Offload " +
+              kOffloadNames[int(alt)] + " (Precision fp8) and process.\nNo: decide without offload.";
+          const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
+          LOGI("preflight: offload offered, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
+          if (reply == OFX::Message::eMessageReplyYes) {
+            switchTo = alt;
+            return Preflight::SwitchOffload;
+          }
+        }
+      }
       // Who holds the rest: Flame (this process), our resident worker, everyone else.
       double flame = 0.0, others = 0.0;
       std::string list;
@@ -1168,10 +1305,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
       LOGW("preflight: GPU %.1f GB total, %.1f free; Flame holds %.1f GB, LTX worker %.1f GB, other apps %.1f GB (%s)",
            v.totalGB, v.freeGB, flame, reusable, others, list.c_str());
       std::string msg = "This clip may not fit in GPU memory.\n\nEstimated need: about " + fmtGB(need) +
-                        " GB (" + effectivePrecision(prec) + ", " + std::to_string(est.modelW) + "x" +
-                        std::to_string(est.modelH) + ", " + std::to_string(est.modelFrames) +
-                        " frames per chunk).\nAvailable: " + fmtGB(available) + " GB = " + fmtGB(v.freeGB) +
-                        " GB free";
+                        " GB (" + effectivePrecision(prec) + (offload != Offload::Off ? ", offload" : "") + ", " +
+                        std::to_string(est.modelW) + "x" + std::to_string(est.modelH) + ", " +
+                        std::to_string(est.modelFrames) + " frames per chunk).\nAvailable: " + fmtGB(available) +
+                        " GB = " + fmtGB(v.freeGB) + " GB free";
       if (reusable > 0.0) msg += " + " + fmtGB(reusable) + " GB held by the LTX worker";
       msg += " - " + fmtGB(head) + " GB reserved for Flame.\nIn use on the " + fmtGB(v.totalGB) +
              " GB GPU: Flame " + fmtGB(flame) + " GB, other apps " + fmtGB(others) + " GB" +
@@ -1183,7 +1320,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
       if (prep_) prep_->set(0.5, "GPU memory warning: answer the question in Flame", true);
       const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
       LOGI("preflight: warning shown, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
-      if (reply == OFX::Message::eMessageReplyNo) return false;
+      if (reply == OFX::Message::eMessageReplyNo) return Preflight::Cancel;
       if (reply != OFX::Message::eMessageReplyYes) {
         // The host did not ask (decision 56 fallback B): go ahead, but say so in the footer.
         setPersistentMessage(OFX::Message::eMessageWarning, "",
@@ -1192,15 +1329,17 @@ class AlphaGenEffect : public OFX::ImageEffect {
       }
       warned = true;
     }
-    char buf[512];
+    char buf[768];
     std::snprintf(buf, sizeof buf,
                   "{\"estimate_gb\":%.2f,\"free_gb\":%.2f,\"total_gb\":%.2f,\"resident_gb\":%.2f,"
                   "\"reserve_gb\":%.2f,\"model_w\":%d,\"model_h\":%d,\"model_frames\":%d,\"nvml\":%s,"
-                  "\"warned\":%s,",
+                  "\"warned\":%s,\"offload\":\"%s\",\"ram_need_gb\":%.2f,\"ram_available_gb\":%.2f,"
+                  "\"sim_vram_gb\":%.2f,\"sim_ram_gb\":%.2f,",
                   need, v.freeGB, v.totalGB, reusable, head, est.modelW, est.modelH, est.modelFrames,
-                  v.ok ? "true" : "false", warned ? "true" : "false");
+                  v.ok ? "true" : "false", warned ? "true" : "false", offloadArg(offload), ram.gb, ramAvailable,
+                  simV, simR);
     vramJson = std::string(buf) + "\"gpu\":" + jsonStr(v.name) + ",\"driver\":" + jsonStr(v.driver) + "}";
-    return true;
+    return Preflight::Go;
   }
 
   // Fetches every frame of the clip during this action and hands them to a detached job.
@@ -1276,10 +1415,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
                    ": too large for the LTX model (6K and above are not supported). Scale the clip "
                    "down before this node and the matte up after it, or give the source an alpha "
                    "that limits the region of interest.");
-    int prec = 0, chunkMode = 0, mergeMode = 0;
+    int chunkMode = 0, mergeMode = 0;
     bool unload = true;
     double head = 0.0;
-    precision_->getValue(prec);
+    Offload offload = offloadMode();  // decision 82: Off on macOS
+    int prec = precisionIndex();      // fp8 with offload
     if (kMps && prec == 1)  // decision 34: no silent downgrade
       return error("fp8 is not available on Apple Silicon (MPS has no fp8 type): set Precision to bf16.");
     unload_->getValue(unload);
@@ -1290,20 +1430,39 @@ class AlphaGenEffect : public OFX::ImageEffect {
     // staging; memory is checked before that against the worst case (4x), which bounds any plan.
     const int hold = frameHold();
     const int planHold = hold == 0 ? kAutoMaxHold : hold;
-    const int sizeIdx = chooseChunkSize(chunkMode, prec == 1, roi.box.w, roi.box.h, n, !unload, head, planHold);
-    const int overlap = hold == 0 ? kSizeOverlap[sizeIdx] : heldOverlap(sizeIdx, hold);
+    int sizeIdx = 0, overlap = 0, modelFrames = 0;
     std::vector<Chunk> chunks;
-    int modelFrames = std::min(kSizeLen[sizeIdx], heldModelFrames(n, planHold));
-    if (hold != 0) {
-      chunks = planChunks(n, heldChunkLen(sizeIdx, hold), overlap);
-      modelFrames = 0;
-      for (auto& c : chunks) c.hold = hold, modelFrames = std::max(modelFrames, heldModelFrames(c.len, hold));
-    }
-    LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s",
-         kChunkSizeNames[chunkMode], kSizeLen[sizeIdx], overlap, kFrameHoldNames[std::min(4, std::max(0, frameHoldIndex()))],
-         kMergeNames[mergeMode]);
+    auto plan = [&] {
+      sizeIdx = chooseChunkSize(chunkMode, prec == 1, offload, roi.box.w, roi.box.h, n, !unload, head, planHold);
+      overlap = hold == 0 ? kSizeOverlap[sizeIdx] : heldOverlap(sizeIdx, hold);
+      chunks.clear();
+      modelFrames = std::min(kSizeLen[sizeIdx], heldModelFrames(n, planHold));
+      if (hold != 0) {
+        chunks = planChunks(n, heldChunkLen(sizeIdx, hold), overlap);
+        modelFrames = 0;
+        for (auto& c : chunks) c.hold = hold, modelFrames = std::max(modelFrames, heldModelFrames(c.len, hold));
+      }
+      LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s; offload %s",
+           kChunkSizeNames[chunkMode], kSizeLen[sizeIdx], overlap,
+           kFrameHoldNames[std::min(4, std::max(0, frameHoldIndex()))], kMergeNames[mergeMode], offloadArg(offload));
+    };
+    plan();
     std::string vramJson;
-    if (!preflight(modelFrames, roi.box.w, roi.box.h, vramJson)) return;
+    Offload switchTo = Offload::Off;
+    Preflight pf = preflight(modelFrames, roi.box.w, roi.box.h, n, offload, switchTo, vramJson);
+    if (pf == Preflight::SwitchOffload) {
+      // Decision 82: the user said Yes to offload. The node shows it (Offload, Precision fp8 and
+      // disabled), so render's cache key and later runs match this one.
+      LOGI("process: the user chose offload %s for this node; planning again", offloadArg(switchTo));
+      offload_->setValue(int(switchTo));
+      setPrecisionIfChanged(1);
+      refreshSetupUi();
+      offload = switchTo;
+      prec = 1;
+      plan();
+      pf = preflight(modelFrames, roi.box.w, roi.box.h, n, offload, switchTo, vramJson);
+    }
+    if (pf != Preflight::Go) return;
     if (prep_ && prep_->cancelled()) return prepCancelled();
     const std::string sig = paramSignature(&roi);
     const std::string root = cacheRoot();
@@ -1462,7 +1621,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     }
     js
        << ",\"seconds\":" << seconds << ",\"simulate\":" << jsonStr(kSimulations[sim])
-       << ",\"precision\":" << jsonStr(effectivePrecision(prec)) << ",\"vram\":" << vramJson
+       << ",\"precision\":" << jsonStr(effectivePrecision(prec)) << ",\"offload\":" << jsonStr(offloadArg(offload))
+       << ",\"sim_vram_gb\":" << simVramGB() << ",\"sim_ram_gb\":" << simRamGB() << ",\"vram\":" << vramJson
        << ",\"flame_pid\":" << getpid()
        << ",\"title\":" << jsonStr("LTX Alpha Gen - " + std::to_string(n) + " frames") << "}";
     const std::string manifest = stagingDir() + "/ltxag_job_" + jobId + ".json";
@@ -1739,6 +1899,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::Clip* dst_;
   OFX::ChoiceParam* chunkSize_;
   OFX::ChoiceParam* frameHold_;
+  OFX::ChoiceParam* offload_;
   OFX::ChoiceParam* merge_;
   OFX::IntParam* roiMargin_;
   OFX::BooleanParam* roiMask_;
@@ -2030,7 +2191,8 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     // Chunking, ROI, Cache, Motion), so Licence/Models overflow to tab 2, which Flame names after
     // the next page ("Setup"). It took over the spacer column, and keeps its Version label, so a
     // test in Flame shows which build is loaded.
-    auto* gMotion = group("grpMotion", "Motion", main);
+    // Decision 82: Offload joined this column (5 rows: 2 + 2 + 1), the only one with room left.
+    auto* gMotion = group("grpMotion", "Motion, Memory", main);
     auto* hold = labelled(desc.defineChoiceParam(kPFrameHold), "Frame Hold",
                           "For fast motion. The model packs 8 frames into one step, so motion "
                           "within 8 frames can blur the matte. 2x/4x/8x repeat each frame so a "
@@ -2040,6 +2202,18 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     for (const char* c : kFrameHoldNames) hold->appendOption(c);
     hold->setDefault(0);
     place(*hold, gMotion);
+    // Decision 82: defined in release builds too; index stored, Off (0) = the behaviour before 82.
+    auto* off = labelled(desc.defineChoiceParam(kPOffload), "Offload",
+                         kMps ? "Weight offload is for NVIDIA GPUs only; not used on this Mac."
+                              : "For GPUs with little memory. RAM: the model's weights stay in this "
+                                "computer's memory (about 27 GB pinned, 34 GB while loading) and stream to the GPU; Disk: "
+                                "they are read from the model file on demand. Each chunk is slower, so "
+                                "Chunk Size Auto takes the longest that fits. fp8 only: Precision is "
+                                "set to fp8.");
+    for (const char* o : kOffloadNames) off->appendOption(o);
+    off->setDefault(0);
+    off->setEvaluateOnChange(false);
+    place(*off, gMotion);
     place(*label("version", "Version", LTXAG_VERSION " (" LTXAG_GIT ")"), gMotion);
 
     // --- Licence (5 rows, per user) ---

@@ -403,7 +403,7 @@ const std::vector<std::string> kExpectedParams = {
     "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "mergeMode", "roiMargin",
     "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "simSeconds",
     "simulate", "simNeedGB", "pythonPath", "enforceGate", "autoRefresh", "useDummy", "initialized", "nodeId",
-    "refreshTick", "roiState", "version"};
+    "refreshTick", "roiState", "version", "offload"};
 
 void testDescribe(Ctx& c) {
   OfxPlugin* p = c.host->plugin();
@@ -438,6 +438,15 @@ void testDescribe(Ctx& c) {
     bool slave = false;
     for (int i = 0; i < 64; ++i) slave = slave || d.props.getStr(kOfxImageEffectPropClipPreferencesSlaveParam, i) == "inputColour";
     CHECK(slave, "Input Colour is a clip preferences slave param");
+  }
+  // Decision 82: Offload Off / RAM / Disk, default Off (setups saved before it load as before).
+  if (d.params.byName.count("offload")) {
+    const PropSet& op = d.params.byName["offload"]->props;
+    CHECK(op.getStr(kOfxParamPropChoiceOption, 0) == "Off" && op.getStr(kOfxParamPropChoiceOption, 1) == "RAM" &&
+              op.getStr(kOfxParamPropChoiceOption, 2) == "Disk" && op.getStr(kOfxParamPropChoiceOption, 3).empty(),
+          "Offload options Off, RAM, Disk");
+    CHECK(op.getInt(kOfxParamPropDefault) == 0, "Offload default Off");
+    CHECK(op.getInt(kOfxParamPropSecret) == 0, "Offload visible in dev and release builds");
   }
   CHECK(d.props.getStr("OfxImageEffectPropColourManagementStyle") == "OfxImageEffectColourManagementOCIO",
         "OCIO colour management declared");
@@ -1056,6 +1065,115 @@ void testMacFp8(Ctx& c) {
   CHECK(j.state == "none" && contains(j.message, "fp8 is not available on Apple Silicon"), "fp8 refused: " + j.message);
 }
 
+// Decision 82: the diagnostic memory simulation drives preflight, the Auto chunk size and the
+// offload offer, so offload can be tested on big machines (and here, without a GPU).
+std::string logSince(size_t& mark) {
+  const std::string log = readFile(home() + "/.cache/ltx-alphagen/logs/ltx-alphagen.log");
+  const std::string tail = mark <= log.size() ? log.substr(mark) : log;
+  mark = log.size();
+  return tail;
+}
+
+bool asked(Instance& in, size_t from, const std::string& text) {
+  for (size_t i = from; i < in.messages.size(); ++i)
+    if (in.messages[i].type == kOfxMessageQuestion && contains(in.messages[i].text, text)) return true;
+  return false;
+}
+
+struct EnvVar {
+  std::string name;
+  EnvVar(const char* n, const char* v) : name(n) { setenv(n, v, 1); }
+  ~EnvVar() { unsetenv(name.c_str()); }
+};
+
+void testOffloadSim(Ctx& c) {
+  c.readyConfig();
+  Scene sc{1280, 720, 40, AlphaMode::Opaque};
+  size_t mark = 0;
+  logSince(mark);
+  auto in = c.node(sc);
+  c.readyConfig(in.get());
+  in->setDouble("headroomGB", 1.0);
+  in->setInt("chunkSize", 0);  // Auto
+  CHECK(in->getInt("offload") == 0, "new node: Offload Off");
+  {
+    // A big simulated card: GPU-only, the longest chunk, no question.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "200");
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(j.state == "done", "200 GB simulated: job runs: " + j.state + " " + j.message);
+    CHECK(!asked(*in, m, ""), "200 GB simulated: no question");
+    CHECK(contains(log, "SIMULATION ACTIVE"), "the simulation is logged loudly");
+    CHECK(contains(log, "chunk size Auto -> 145 model frames") && contains(log, "offload off"),
+          "200 GB: Auto takes Full, offload off");
+  }
+  if (c.mac) {
+    // Offload is CUDA only: the param is disabled and ignored; the simulation still drives preflight.
+    CHECK(!in->enabled("offload"), "macOS: Offload disabled");
+    in->setInt("offload", 1);
+    CHECK(in->enabled("precision"), "macOS: Precision stays enabled");
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16");
+    in->replies = {Reply::No};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(j.state == "none" && asked(*in, m, "may not fit in GPU memory"), "macOS 16 GB simulated: the warning, No");
+    CHECK(!asked(*in, m, "weight offload"), "macOS: no offload offered");
+    CHECK(contains(log, "chunk size Auto -> 33 model frames") && contains(log, "offload off"),
+          "macOS 16 GB: Auto falls to Quarter, offload off");
+    in->setInt("offload", 0);
+    return;
+  }
+  CHECK(in->enabled("offload"), "Linux: Offload enabled");
+  {
+    // A 16 GB card: GPU-only doesn't fit even Quarter, offload to RAM does: offered; Yes switches the
+    // node (Offload RAM, Precision fp8 and disabled) and plans again with the offload estimate.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "64");
+    in->setInt("precision", 0);
+    in->replies = {Reply::Yes};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(asked(*in, m, "weight offload to RAM"), "16 GB: offload to RAM offered");
+    CHECK(j.state == "done", "Yes: the job runs: " + j.state + " " + j.message);
+    CHECK(in->getInt("offload") == 1 && in->getInt("precision") == 1, "Yes: node set to Offload RAM, fp8");
+    CHECK(!in->enabled("precision"), "with offload Precision is disabled");
+    CHECK(contains(log, "chunk size Auto -> 33 model frames") && contains(log, "offload off"),
+          "16 GB GPU-only: first plan Quarter");
+    CHECK(contains(log, "with offload") && contains(log, "offload ram") && contains(log, "offload=ram"),
+          "planned again with offload; the worker got --offload ram");
+    note(std::string("16 GB simulated: ") +
+         (contains(log, "Auto -> 145 model frames, overlap 24; frame hold Off; merge Smooth; offload ram")
+              ? "offload plan Full (145)"
+              : "offload plan below Full"));
+  }
+  {
+    // The same node on a 16 GB machine: pinned weights don't fit the host: asked, No = no job.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "16");
+    in->replies = {Reply::No};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(asked(*in, m, "may not fit in this computer's memory"), "16 GB RAM: host memory question");
+    CHECK(j.state == "none", "No: no job (" + j.state + ")");
+    CHECK(contains(log, "host RAM need"), "host RAM need logged");
+  }
+  {
+    // GPU-only on that machine: RAM offload doesn't fit the host, Disk does: Disk is offered; No,
+    // then the usual question, No.
+    in->setInt("offload", 0);
+    CHECK(in->enabled("precision"), "Offload Off: Precision enabled again");
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "28");
+    in->replies = {Reply::No, Reply::No};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    CHECK(asked(*in, m, "weight offload to disk"), "28 GB RAM: Disk offered instead of RAM");
+    CHECK(asked(*in, m, "Process anyway?"), "No: the GPU-only question follows");
+    CHECK(j.state == "none" && in->getInt("offload") == 0, "No twice: no job, Offload still Off");
+  }
+}
+
 void testCollectLogs(Ctx& c) {
   c.readyConfig();
   Scene sc{320, 240, 9, AlphaMode::Opaque};
@@ -1245,7 +1363,7 @@ int main(int argc, char** argv) {
       {"auto_hold", testAutoHold},    {"source_changed", testSourceChanged},
       {"roi", testRoi},               {"cancel", testCancel},            {"failures", testFailures},
       {"too_large", testTooLarge},    {"memory_warning", testMemoryWarning}, {"prep_window", testPrepWindow},
-      {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8},
+      {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8}, {"offload_sim", testOffloadSim},
       {"collect_logs", testCollectLogs}};
   const std::vector<Test> full = {
       {"describe", testDescribe}, {"release_gate", testFullGate}, {"real_matte", testRealMatte},

@@ -45,6 +45,8 @@ double availableRamBytes() {
 }
 
 // Per-user temp folder (/var/folders/.../T). On disk, not RAM-backed like /dev/shm.
+HostRam queryHostRam() { return HostRam{}; }  // offload is CUDA only (decision 82)
+
 std::string stagingDir() {
   char buf[1024] = {0};
   const size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof buf);
