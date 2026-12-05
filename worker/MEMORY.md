@@ -13,10 +13,23 @@ Worker side of the Memory tiers (`ofx/MEMORY.md` has the plugin side). Split out
   step** via safetensors (`disk.py` `DiskBlockReader.read_into`) and downcasts on the CPU. An fp8 copy on disk
   (like the fp16 copy, 68) would halve that read and the cold build; NOT built (needs a Setup step, 21 GB, its
   own embeddings ident), UNVERIFIED that `fp8_cast` loads it unchanged.
-- **Resident (55 extended):** with Unload off the streaming wrapper is built once (`_prepared_builder().build`,
-  as `_streaming_model`, `blocks.py:201-225`) and kept; `drop_transformer` calls `teardown()` + `dispose()`. With
-  Unload on, upstream's per-chunk build/teardown stays. Another offload mode or VRAM cap restarts the server
-  (`request_matches`). The info file has `rss_gb` (RssAnon) for the plugin's RAM check.
+- **Resident (55 extended):** with offload the streaming wrapper is built once (`_prepared_builder().build`,
+  as `_streaming_model`, `blocks.py:201-225`) and kept for the job, Unload on or off (job.py `rebuild_transformer`
+  is true only for GPU-only with Unload on; with Unload on the server ends after the job); `drop_transformer` calls
+  `teardown()` + `dispose()`. Another offload mode or VRAM cap restarts the server (`request_matches`).
+- **Release per chunk** (`Engine.release_for_chunk`, before each chunk, CUDA + offload + kept server): the kept
+  wrapper (2.4 GB at HD, 2.0 at 720p; measured as reserved before/after its build) stays on the GPU through the
+  decode, so the DiffVAE planner is asked for the native-size plan (`tiling_config_for_vae(free_bytes=)`,
+  `helpers.py:150`) with upstream's budget (`activation_budget_bytes`, `devices.py:134`), minus the wrapper if it
+  isn't built yet. No tile: the chunk runs upstream's own ctx (`resident_ctx` → `_transformer_ctx`, built and torn
+  down around the denoise loop, `blocks.py:554` → `508-510` → `_streaming_model` `200-220`), so the decode gets the
+  memory; the next chunk asks again. **Safety net** (`Engine.stream`): a chunk refused anyway (no decode tile
+  even natively) while the wrapper is held drops it and is retried once; the refusal is raised in
+  `stream_chunks`' eager set-up (`ic_lora.py:700` `_prepare_run` → `486` `ensure_tiling_config` →
+  `diffusion_tiling.py:402-403`) before the lazy denoise and decode generators (`ic_lora.py:738`, `791`, `807`),
+  so no work is lost. Refused again = `too_large` as before. HD 2 × 33 (`tools/offload_measure.sh`): 8 GB cap,
+  every chunk released (the conservative side: chunk 1 also ran with the wrapper held in the earlier A/B),
+  48.0 / 49.8 s; 12 GB cap, built once and kept, 43.8 (incl. 7.2 s build) / 38.1 s; both PASS (error 0.0023-0.0026). The info file has `rss_gb` (RssAnon) for the plugin's RAM check.
 - **Diagnostics:** `--sim-vram-gb` / `$LTXAG_SIM_VRAM_GB`: `torch.cuda.set_per_process_memory_fraction`
   (`torch/cuda/memory.py:173`) caps torch's allocator; `free` reports what is left of the cap. Not covered: the
   CUDA context (~0.7 GB) and non-torch allocations, other processes on the real card, PCIe/disk speed of a
@@ -36,8 +49,8 @@ Worker side of the Memory tiers (`ofx/MEMORY.md` has the plugin side). Split out
   | HD Disk (page cache) | 3.51/9.28/23.4 s | 38/113/224 s | 13.1/24.7/41.7 GB | 7.1-17.3 GB |
 
   Build (warm page cache): Off 6.6 s, RAM 7.0 s, Disk 1.4 s; **RAM cold** (file not cached) 323 s, as the mmap
-  read runs at 0.12 GB/s (42.5 GB, peak RSS 72 GB incl. file pages). With Unload on, RAM rebuilds per chunk at
-  no measurable cost while cached (21.6/20.5 s per chunk vs 21.4 kept), RssAnon 13 → 19 GB between chunks.
+  read runs at 0.12 GB/s (42.5 GB, peak RSS 72 GB incl. file pages). A rebuild per chunk (the old Unload-on path) costs
+  nothing measurable while cached (21.6/20.5 s per chunk vs 21.4 kept), RssAnon 13 → 19 GB between chunks.
   **Disk, cold** (file not cached, `MEM_CAP=24G` so it can't be): ~300 s per step (720p × 33), i.e. ~40 min per
   chunk: 42 GB per step at 0.12-0.14 GB/s from the test box's local RAID (dd: O_DIRECT 0.33, buffered 0.38 GB/s).
   NVMe at 3-7 GB/s would be ~6-14 s per step (UNVERIFIED). Disk only pays where the file stays in page cache,
@@ -81,5 +94,5 @@ Worker side of the Memory tiers (`ofx/MEMORY.md` has the plugin side). Split out
   720p 0.0034). Not run: HD × 73 under 12 GB / 10 GB (OOM in the reference encode, 2.3 GB), 720p × 145 under
   10, HD × 145 under 16 or 24 (OOM before the denoise), so those need more than the floor. GPU-only, HD × 73,
   transformer kept, 32 GB cap: ran (28.0 GB peak allocated). With the wrapper kept, HD 2 × 33 under 8 GB:
-  chunk 2 refused even natively (2.4 GB held); rebuilt per chunk: both ran. That is Low Memory (`ofx/MEMORY.md`).
+  chunk 2 refused even natively (2.4 GB held); rebuilt per chunk: both ran. Hence the release per chunk above (`ofx/MEMORY.md`).
 

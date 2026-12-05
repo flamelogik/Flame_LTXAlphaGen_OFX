@@ -66,7 +66,9 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
     (video-only, `chunks/operators.py:285`);
   - **55:** with Unload off, **class-level** `DiffusionStage._transformer_ctx` → build once, keyed
     by checkpoint + LoRA set (saves ~6 s per chunk, but holds a transformer through the next
-    encode and decode, so with Unload on the worker rebuilds per chunk as upstream does). The
+    encode and decode, so with Unload on the worker rebuilds per chunk as upstream does; with
+    offload (82) the wrapper is kept for the job and released per chunk only when needed,
+    `MEMORY.md`). The
     single-GPU `Builder.build` ignores the per-call `video_tools` kwarg (ARG002);
   - `ltx_pipelines.utils.samplers.tqdm` → a stepping wrapper that reports each step (no callback;
     `samplers.py:72`);

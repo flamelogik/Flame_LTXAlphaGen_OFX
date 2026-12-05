@@ -87,6 +87,9 @@ log = Logger("worker")
 OFFLOAD_MODES = ("off", "ram", "disk")  # decision 82: upstream OffloadMode NONE / CPU / DISK
 # Upstream's DiffVAE decode planner refusing a chunk (diffusion_tiling.py:402, decision 72/82).
 NO_DECODE_TILE = "Cannot fit a DiffVAE decode tile"
+# GPU memory the kept streaming wrapper holds (torch reserved at a chunk's start, RAM offload, fp8: HD 2.4,
+# 720p 2.0 GB; worker/MEMORY.md), used to predict a chunk's decode room before the wrapper exists.
+WRAPPER_GB_DEFAULT = 2.4
 
 
 def sim_vram_from_env() -> float:
@@ -417,6 +420,9 @@ class Engine:
         self._on_step = lambda k, n: None
         self._install_step_hook()  # injection 5
         self._transformer, self._transformer_key = None, None
+        # Decision 82: with offload the kept streaming wrapper is released for a chunk whose decode would
+        # not fit next to it (release_for_chunk); that chunk then runs upstream's build/teardown.
+        self._release_chunk, self._wrapper_gb, self._keeps = False, WRAPPER_GB_DEFAULT, keep_transformer
         if keep_transformer:  # injection 3
             # Class-level, keyed by checkpoint + LoRA set: ICLoraPipeline builds its base stage
             # with loras=() and applies the IC-LoRA through stage.with_loras(), which copy.copy()s
@@ -428,6 +434,12 @@ class Engine:
             engine = self
 
             def resident_ctx(stage, **kwargs):
+                if stage._is_streaming and engine._release_chunk:
+                    # Upstream's own context: built here, torn down right after the denoising loop
+                    # (blocks.py:554 -> 508-510 -> 502-506 -> _streaming_model 200-220), so the decode
+                    # gets the wrapper's memory. Re-pins the weights from the file (page cache).
+                    engine.drop_transformer()
+                    return original_ctx(stage, **kwargs)
                 builder = stage._transformer_builder
                 key = (str(builder.checkpoint), tuple((str(l.path), float(l.strength)) for l in builder.loras),
                        stage._is_streaming)
@@ -438,8 +450,10 @@ class Engine:
                         # Decision 82: the streaming wrapper (pinned blocks / disk reader, 2 GPU
                         # slots, non-block weights on the GPU) as _streaming_model builds it
                         # (blocks.py:201-225), but kept: no ~40 GB re-read per chunk.
+                        before = engine.accel.reserved_gb()
                         wrapper = stage._prepared_builder().build(device=stage._device, dtype=stage._dtype)
                         engine._transformer = blocks.X0Model(wrapper).eval()
+                        engine._wrapper_gb = max(0.5, engine.accel.reserved_gb() - before)
                     else:
                         engine._transformer = stage._build_transformer(**kwargs)
                     engine._transformer_key = key
@@ -502,10 +516,44 @@ class Engine:
     def vram_gb(self) -> float:
         return self.accel.reserved_gb()
 
+    def release_for_chunk(self, wp: int, hp: int, frames: int) -> bool:
+        """Decision 82: whether this chunk must run without the kept streaming wrapper. The wrapper stays
+        on the GPU through the decode, so the decode planner must find a tile in what is free next to it:
+        asked of the planner itself (native size, the fallback plan) with the free budget as upstream
+        measures it (devices.py:134 activation_budget_bytes), minus the wrapper if it isn't built yet."""
+        if not self._keeps or self.offload == "off" or self.accel.kind != "cuda":
+            return False
+        from ltx_core.devices import activation_budget_bytes
+
+        free = activation_budget_bytes(self.pipeline.device)
+        if self._transformer is None:
+            free -= int(self._wrapper_gb * 2**30)
+        try:
+            self.native_decode_tiling(wp, hp, frames, free_bytes=max(0, free))
+            return False
+        except ValueError as exc:
+            if NO_DECODE_TILE not in str(exc):
+                raise
+            return True
+
     def stream(self, request: dict, wp: int, hp: int, frames: int, label: str, emit):  # noqa: ANN201
         """stream_chunks with upstream's default decode plan; only if that finds no tile, again with
         the tiles planned for the native size (decision 82). The refusal comes from the planner in
-        stream_chunks' set-up (ic_lora.py:486), before any denoising, so the retry costs nothing."""
+        stream_chunks' set-up (ic_lora.py:486, run eagerly by stream_chunks before its denoise and decode
+        generators: ic_lora.py:700 _prepare_run, then the lazy 738 generate_uniform_chunks, 791 decoded, 807),
+        so a retry loses no work. Refused even natively while the offload wrapper is held: release it
+        and try once more (the safety net behind release_for_chunk)."""
+        try:
+            return self._stream_planned(request, wp, hp, frames, label, emit)
+        except ValueError as exc:
+            if NO_DECODE_TILE not in str(exc) or self._transformer is None or self.offload == "off":
+                raise
+        emit("info", f"{label}: no decode tile next to the kept offload wrapper; released for this chunk")
+        self.drop_transformer()
+        self._release_chunk = True
+        return self._stream_planned(request, wp, hp, frames, label, emit)
+
+    def _stream_planned(self, request: dict, wp: int, hp: int, frames: int, label: str, emit):  # noqa: ANN202
         try:
             if self.native_decode_plan:
                 raise ValueError(NO_DECODE_TILE + " (A/B: --native-decode-plan)")
@@ -521,7 +569,7 @@ class Engine:
         decoded, _, _ = self.pipeline.stream_chunks(**request, tiling_config=tiling)
         return decoded
 
-    def native_decode_tiling(self, wp: int, hp: int, frames: int):  # noqa: ANN201 - a TileSizeConfig
+    def native_decode_tiling(self, wp: int, hp: int, frames: int, free_bytes=None):  # noqa: ANN001, ANN201
         """Decision 82: DiffVAE decode tiles planned for the size the decoder really produces.
         The worker requests 2x width/height (stage 1 native), and upstream plans the decode for that
         request (ic_lora.py:486 ensure_tiling_config -> helpers.py:150 tiling_config_for_vae), budgeting
@@ -533,7 +581,8 @@ class Engine:
 
         dec = self.pipeline.video_decoder
         return tiling_config_for_vae(dec.checkpoint_path, height=hp, width=wp, num_frames=frames,
-                                     diffvae_optimization=dec.diffvae_optimization, device=self.pipeline.device)
+                                     diffvae_optimization=dec.diffvae_optimization, device=self.pipeline.device,
+                                     free_bytes=free_bytes)
 
     def run(self, inp: str, chunks, out_prefix: str, conv: colour.Converter, emit, seed: int = SEED_DEFAULT,
             holds=None):
@@ -596,6 +645,11 @@ class Engine:
                 request = dict(prompt="", seed=seed, height=hp * 2, width=wp * 2, num_frames=np_,
                                frame_rate=FRAME_RATE, images=[], video_conditioning=[(MEMORY_REF, 1.0)],
                                skip_stage_2=True, vae_dtype=torch.bfloat16 if self.fp16 else None)
+                self._release_chunk = self.release_for_chunk(wp, hp, np_)
+                if self._release_chunk:
+                    emit("info", f"{label}: decode needs the offload wrapper's GPU memory: rebuilt for this chunk "
+                                 f"({'held' if self._transformer is not None else 'not built yet'}, "
+                                 f"~{self._wrapper_gb:.1f} GB)")
                 decoded = self.stream(request, wp, hp, np_, label, emit)
                 video = torch.cat([c.video.to("cpu") for c in decoded], dim=0)  # (F,H,W,C) bf16 in [0,1]
             MemoryFrameSource.frames = None

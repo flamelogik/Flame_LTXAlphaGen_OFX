@@ -36,7 +36,7 @@ VramNeed estimateVramNeed(bool fp8, int width, int height, int framesInLargestCh
 // (resident) streaming wrapper holds only the non-block weights and the slots, so one formula
 // covers both. Balanced (lowMemory false): fitted to uncapped runs, i.e. with room for large decode
 // tiles. Low Memory (true): the least a chunk ran with under torch caps (denoising; the decode tiles
-// shrink to what is left, the wrapper is rebuilt per chunk), ofx/MEMORY.md.
+// shrink to what is left; the worker releases the wrapper for a chunk whose decode needs it), ofx/MEMORY.md.
 VramNeed estimateVramNeedOffload(int width, int height, int framesInLargestChunk, bool lowMemory = false);
 // Free GPU memory upstream's DiffVAE decode planner needs at a chunk's start, else it refuses the chunk.
 double decodePlannerFreeGB(int width, int height, int frames);

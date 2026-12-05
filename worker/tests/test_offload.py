@@ -53,7 +53,7 @@ class OffloadModeTest(unittest.TestCase):
         off = types.SimpleNamespace(precision="fp8", model_dir="/m", offload="off", sim_vram_gb=0.0,
                                     rebuild_transformer=True)
         self.assertTrue(ltx_worker.request_matches({"precision": "fp8", "model_dir": "/m"}, off))
-        # Low Memory (82) needs a server that rebuilds per chunk; a keeping server restarts.
+        # A request that rebuilds per chunk (55: GPU-only, Unload on) restarts a keeping server.
         self.assertFalse(ltx_worker.request_matches({**req, "rebuild_transformer": True}, a))
         self.assertTrue(ltx_worker.request_matches({**req, "rebuild_transformer": False}, a))
 
@@ -70,7 +70,9 @@ class OffloadModeTest(unittest.TestCase):
             tile_size=544), width=types.SimpleNamespace(tile_size=960))
         eng = types.SimpleNamespace(pipeline=types.SimpleNamespace(stream_chunks=stream_chunks),
                                     native_decode_plan=native, accel=types.SimpleNamespace(free_gb=lambda: 9.5),
-                                    native_decode_tiling=lambda w, h, f: calls.append(("plan", w, h, f)) or tile)
+                                    native_decode_tiling=lambda w, h, f: calls.append(("plan", w, h, f)) or tile,
+                                    _transformer=None, offload="off", _release_chunk=False)
+        eng._stream_planned = lambda *a: ltx_worker.Engine._stream_planned(eng, *a)
         return eng, calls, said, tile
 
     def test_decode_plan_default_untouched(self):
@@ -99,6 +101,73 @@ class OffloadModeTest(unittest.TestCase):
         ltx_worker.Engine.stream(eng, {}, 640, 352, 33, "c", lambda *p: None)
         self.assertEqual(len(calls), 2)
         self.assertIs(calls[1]["tiling_config"], tile)
+
+    def test_retry_without_the_wrapper_when_refused(self):
+        # Safety net (82): even the native plan finds no tile while the offload wrapper is held. The
+        # refusal is raised in stream_chunks' eager set-up, before any denoising, so the chunk is retried
+        # once with the wrapper released.
+        said, events = [], []
+        eng, calls, _, tile = self._engine(refuse_default=True)
+
+        def plan(w, h, f):
+            calls.append(("plan", w, h, f))
+            if eng._transformer is not None:
+                raise ValueError(ltx_worker.NO_DECODE_TILE + " under the memory budget: ...")
+            return tile
+
+        eng.native_decode_tiling = plan
+        eng._transformer, eng.offload = object(), "ram"
+        eng.drop_transformer = lambda: events.append("drop") or setattr(eng, "_transformer", None)
+        out = ltx_worker.Engine.stream(eng, {"height": 2176}, 1920, 1088, 33, "chunk 2/2",
+                                       lambda *p: said.append(" ".join(map(str, p))))
+        self.assertEqual(list(out), ["chunk"])
+        self.assertEqual(events, ["drop"])
+        self.assertTrue(eng._release_chunk)  # resident_ctx then runs upstream's build/teardown
+        self.assertIs(calls[-1]["tiling_config"], tile)
+        self.assertIn("released for this chunk", said[0])
+        # Only once: refused again without the wrapper = too_large, as before.
+        eng, calls, _, _ = self._engine(refuse_default=True)
+        eng.native_decode_tiling = lambda w, h, f: (_ for _ in ()).throw(ValueError(ltx_worker.NO_DECODE_TILE))
+        eng._transformer, eng.offload = object(), "ram"
+        eng.drop_transformer = lambda: setattr(eng, "_transformer", None)
+        with self.assertRaises(ValueError):
+            ltx_worker.Engine.stream(eng, {}, 1920, 1088, 33, "c", lambda *p: None)
+        # No wrapper held (GPU-only, or already released): no retry.
+        for offload, held in (("off", object()), ("ram", None)):
+            eng, calls, _, _ = self._engine(refuse_default=True)
+            eng.native_decode_tiling = lambda w, h, f: (_ for _ in ()).throw(ValueError(ltx_worker.NO_DECODE_TILE))
+            eng._transformer, eng.offload = held, offload
+            eng.drop_transformer = lambda: self.fail("dropped")
+            with self.assertRaises(ValueError):
+                ltx_worker.Engine.stream(eng, {}, 1920, 1088, 33, "c", lambda *p: None)
+
+    def _release(self, free_gb, held, floor_gb=3.0, offload="ram", kind="cuda", keeps=True, wrapper_gb=2.4):
+        asked = []
+
+        def plan(w, h, f, free_bytes=None):
+            asked.append(round(free_bytes / 2**30, 3))
+            if free_bytes < floor_gb * 2**30:
+                raise ValueError(ltx_worker.NO_DECODE_TILE + " under the memory budget: ...")
+            return "tile"
+
+        eng = types.SimpleNamespace(_keeps=keeps, offload=offload, accel=types.SimpleNamespace(kind=kind),
+                                    pipeline=types.SimpleNamespace(device="cuda:0"), _wrapper_gb=wrapper_gb,
+                                    _transformer=object() if held else None, native_decode_tiling=plan)
+        devices = types.SimpleNamespace(activation_budget_bytes=lambda dev: int(free_gb * 2**30))
+        with mock.patch.dict(sys.modules, {"ltx_core": types.ModuleType("ltx_core"), "ltx_core.devices": devices}):
+            return ltx_worker.Engine.release_for_chunk(eng, 1920, 1088, 33), asked
+
+    def test_release_for_chunk_predicts_the_decode_floor(self):
+        # Wrapper held: the free budget already excludes it; the decode floor fits -> keep it.
+        self.assertEqual(self._release(4.0, held=True), (False, [4.0]))
+        # Wrapper held, the floor does not fit next to it -> release for this chunk.
+        self.assertEqual(self._release(2.5, held=True), (True, [2.5]))
+        # Wrapper not built yet (first chunk, or released before): its size is subtracted first.
+        self.assertEqual(self._release(5.0, held=False), (True, [2.6]))
+        self.assertEqual(self._release(6.0, held=False, wrapper_gb=2.0), (False, [4.0]))
+        # Never asked without offload, on MPS, or when the server rebuilds per chunk anyway (55).
+        for kw in ({"offload": "off"}, {"kind": "mps"}, {"keeps": False}):
+            self.assertEqual(self._release(0.5, held=True, **kw), (False, []))
 
     def test_sim_vram_from_env(self):
         with mock.patch.dict(os.environ, {"LTXAG_SIM_VRAM_GB": "12"}):
@@ -153,6 +222,21 @@ class JobOffloadTest(unittest.TestCase):
             self.assertIn("--offload ram", text)        # the worker command
             self.assertIn("offload=ram", text)          # the dummy's own report
             self.assertIn("sim_vram_gb=12.0", text)     # job.py's start line
+
+    def test_rebuild_transformer_value(self):
+        # The value job.py sends to the worker (55, 82): per-chunk rebuild only for GPU-only with Unload
+        # on; offload keeps the wrapper for the job (Unload on or off), Low Memory included.
+        import job
+
+        cases = [({"unload": True, "offload": "off"}, True),
+                 ({"unload": False, "offload": "off"}, False),
+                 ({"unload": True, "offload": "ram", "memory": "balanced"}, False),
+                 ({"unload": True, "offload": "ram", "memory": "low"}, False),
+                 ({"unload": True, "offload": "disk", "memory": "low"}, False),
+                 ({"unload": False, "offload": "ram", "memory": "low"}, False),
+                 ({}, True)]  # an old manifest: Unload on, no offload
+        for m, want in cases:
+            self.assertEqual(job.rebuild_transformer(m), want, m)
 
     def test_csv_marks_offload_runs(self):
         import job

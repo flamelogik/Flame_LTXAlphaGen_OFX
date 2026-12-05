@@ -62,21 +62,23 @@ Replaces the unreleased Offload Off / RAM / Disk dropdown (user, 2026-12-05). Pa
 |---|---|---|---|
 | Auto (default) | auto | one of the three, picked per Process | |
 | Fast (32 GB+) | fast | GPU-only (= before 82), node's precision | fp8 HD × 33 est. 25.5 GB, × 73 31.5 (ran under a 32 GB cap): useful chunks from ~32 GB |
-| Balanced (16-32 GB) | balanced | RAM offload, fp8, the wrapper kept per Unload (55) | est. HD × 33 13.9 (a 16 GB card), × 73 24.7, × 145 42.2: 32 GB is where Fast takes over |
-| Low Memory (8-16 GB) | low | RAM offload, fp8, transformer rebuilt per chunk; Disk only as below | ran 720p × 33 at 5.4 GB on the card, HD × 33 under an 8 GB cap (7.6 GB), HD × 73 under 16 (not 12) |
+| Balanced (16-32 GB) | balanced | RAM offload, fp8, the wrapper kept for the job (and after it only with Unload off, 55) | est. HD × 33 13.9 (a 16 GB card), × 73 24.7, × 145 42.2: 32 GB is where Fast takes over |
+| Low Memory (8-16 GB) | low | RAM offload, fp8, the wrapper kept unless a chunk's decode needs its memory; Disk only as below | ran 720p × 33 at 5.4 GB on the card, HD × 33 under an 8 GB cap (7.6 GB), HD × 73 under 16 (not 12) |
 
-- **Balanced vs Low Memory** differ in two things. (1) The estimate: Balanced = the fit to uncapped runs (room
+- **Balanced vs Low Memory** differ only in the estimate: Balanced = the fit to uncapped runs (room
   for large decode tiles, nearly GPU-only speed), Low = the least a chunk ran with under torch caps, so Auto
   takes longer chunks on the same card and the decode tiles shrink (HD × 33 decode 5.7 s uncapped, 7.9 under
-  12 GB, 11.7 under 8). (2) Low never keeps the streaming wrapper: job.py sends `rebuild_transformer` (as Unload
-  on), so ~2.4 GB more is free for the decode. A/B under 8 GB, HD 2 × 33: kept → chunk 2 `too_large` (the
-  native plan found no tile either); rebuilt → both ran (single chunks: bit-identical). A server that keeps
-  the wrapper restarts for a Low request (`request_matches`). The rebuild re-pins the weights from the model
-  file each chunk: free while the file is in the page cache (2 × 33 HD in a 56 GB cgroup: 47.8 / 50.0 s per
-  chunk, as without one), but **OPEN/UNVERIFIED**: a machine whose RAM can't cache the 42 GB file next to the
-  27 GB pinned (~64 GB and less) would re-read it per chunk (cold build 323 s at 0.12 GB/s on the test box;
-  ~15 s from NVMe). If that bites, Low could keep the wrapper and drop it only when the next chunk's
-  native floor doesn't fit.
+  12 GB, 11.7 under 8). For both, the worker keeps the streaming wrapper for the whole job (job.py
+  `rebuild_transformer` is true only for GPU-only with Unload on, 55; a server ends after an Unload job anyway) and
+  releases it for one chunk only when that chunk's decode would not fit next to it
+  (`worker/MEMORY.md`, release per chunk). So the 42 GB file is re-read only for such chunks: on a small card
+  (8 GB cap, HD 2 × 33: every chunk released, 48.0 / 49.8 s per chunk) and not at 12 GB (built once, 7.2 s, then
+  kept: 43.8 / 38.1 s per chunk). Before this, Low always rebuilt per chunk; a machine whose RAM can't cache the
+  file next to the 27 GB pinned (~64 GB and less) would re-read it per chunk (cold build 323 s at 0.12 GB/s on the
+  test box, ~15 s from NVMe UNVERIFIED). That cost remains, only where the card forces a release. The cold case
+  itself was not simulated: it needs the file evicted from the page cache, which the shared test box was
+  using (Flame on the same models). In a 64 GB cgroup (`MEM_CAP=64G`, 12 GB cap) the kept wrapper ran the same
+  (one build, 43.6 / 38.1 s, RssAnon peak 37.3 GB), but read 0 GB from disk: the file was cached outside it.
 - **Auto** (`pickAutoTier`): Fast, Balanced, Low Memory in that order; the first whose GPU estimate fits at the
   chunk size Chunk Size would take (Auto chunking: the longest that fits) and whose host-RAM need fits.
   Nothing fits on the GPU: Low Memory, and the preflight's Yes/No warning appears (never silent). Logged per
@@ -98,7 +100,8 @@ Replaces the unreleased Offload Off / RAM / Disk dropdown (user, 2026-12-05). Pa
 - Manifest `memory` (the tier the run used) and `offload`; vramJson `memory`. Not in the cache key: mattes
   only differ where free memory changes the decode tiles, which was never in the key.
 - Tests: ctest `offload` (labels, keys, tier → offload, the flag, Balanced/Low estimates against the A/B);
-  pytest `test_offload.py` (restart on `rebuild_transformer`, the decode-plan fallback); system test
+  pytest `test_offload.py` (restart on `rebuild_transformer`, the decode-plan fallback, `release_for_chunk`, the retry without the
+  wrapper, job.py's `rebuild_transformer`); system test
   `memory_tiers` (fast tier: Auto picks Fast on 200 GB, Balanced on 16 GB, Low Memory on 10 GB; the bf16
   offer; Fast → Balanced offer; host-RAM question; Low with the flag off (RAM) and on (Disk, the time
   warning); Save Default; old Offload values; macOS: disabled, runs as Fast).

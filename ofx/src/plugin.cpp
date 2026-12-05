@@ -2317,9 +2317,9 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
                                 "size (the log says which and why). Fast: the whole model on the GPU, "
                                 "your Precision. Balanced: fp8, the model's weights stay in this "
                                 "computer's RAM (about 27 GB, 34 GB while loading) and stream to the GPU; "
-                                "large chunks, nearly as fast. Low Memory: as Balanced, but the weights "
-                                "also leave the GPU while each chunk is decoded; for 8-16 GB cards, "
-                                "short chunks. Balanced and Low Memory set Precision to fp8.");
+                                "large chunks, nearly as fast. Low Memory: as Balanced, for 8-16 GB cards: "
+                                "short chunks, and the weights leave the GPU while a chunk is decoded "
+                                "if the decode needs the room. Balanced and Low Memory set Precision to fp8.");
     for (const char* o : kMemoryTierNames) mem->appendOption(o);
     mem->setDefault(int(MemoryTier::Auto));
     mem->setEvaluateOnChange(false);

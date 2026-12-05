@@ -294,6 +294,14 @@ class SubprocessChannel:
         return f"exit {self.proc.returncode}"
 
 
+def rebuild_transformer(m: dict) -> bool:
+    """Decision 55: GPU-only with Unload on rebuilds the transformer per chunk (lower peak). With offload
+    (82) the streaming wrapper stays for the whole job, Unload on or off (the server exits after an Unload
+    job anyway): a rebuild re-pins ~40 GB of weights. The worker itself releases it for a chunk whose
+    decode would not fit next to it (Engine.release_for_chunk)."""
+    return bool(m.get("unload", True)) and m.get("offload", "off") == "off"
+
+
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -486,8 +494,7 @@ def main() -> int:
                        "model_dir": m["model_dir"], "unload": bool(m.get("unload", True)),
                        "seed": int(m.get("seed", 1234)), "holds": holds,
                        "offload": m.get("offload", "off"), "sim_vram_gb": float(m.get("sim_vram_gb", 0.0) or 0.0),
-                       # 55; Low Memory (82) never keeps the streaming wrapper, so the decode gets its memory
-                       "rebuild_transformer": bool(m.get("unload", True)) or m.get("memory") == "low"}
+                       "rebuild_transformer": rebuild_transformer(m)}
             channel = ResidentChannel(m, request, progress, tracker)
         else:
             channel = SubprocessChannel(
