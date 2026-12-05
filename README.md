@@ -71,8 +71,8 @@ time, also while the next chunk runs: on a card with 48 GB or less, leave Unload
 smaller chunk size if it still doesn't fit. A smaller chunk size needs less VRAM.
 Be aware the model could change the 'dominant object' in different chunks, and that 
 there will be seams. Make an informed choice.
-12. You can provide an ROI to focus on one part of the shot. Create a matte outside of
-the plugin via standard Flame nodes, and connect it to the matte channel of the plugin.
+12. Optional: use the node's Matte input to specify an ROI that focuses on one part of the
+shot (see [ROI](#roi-alpha)).
 13. Click the 'Process' button to run the model. It will show a progress bar and time
 estimate. Once the processing is complete it will automatically update the viewer. 
 With Input Colour on Auto the image output shows the picture (display-referred) with a magenta
