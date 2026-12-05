@@ -49,16 +49,17 @@ constexpr double kPinnedDisk = 3.5;
 constexpr double kWorkerBase = 1.5;
 constexpr double kWorkerPerMpxFrame = 0.045;  // a chunk's frames and results on the host
 constexpr double kStagingBytesPerPixel = 6.0 + 2.0;  // staged fp16 RGB + fp16 matte results
-constexpr double kReserveFraction = 0.10, kReserveMin = 4.0;  // for Flame
+constexpr double kReserveFraction = 0.10, kReserveMin = 4.0;  // for Flame (Balanced)
+constexpr double kReserveLow = 0.25;  // Low Memory, both modes (user, 2026-12-05: a last resort for small machines)
 }  // namespace
 
-RamNeed estimateHostRam(Offload o, int frames, int width, int height, double totalRamGB) {
+RamNeed estimateHostRam(MemoryTier t, Offload o, int frames, int width, int height, double totalRamGB) {
   RamNeed n;
   const double mpx = double(std::max(width, 1)) * double(std::max(height, 1)) / 1e6;
   n.pinnedGB = o == Offload::Ram ? kPinnedRam : o == Offload::Disk ? kPinnedDisk : 0.0;
   n.workerGB = kWorkerBase + kWorkerPerMpxFrame * mpx * std::min(std::max(frames, 1), 145);
   n.stagingGB = kStagingBytesPerPixel * mpx * 1e6 * std::max(frames, 0) / 1073741824.0;
-  n.reserveGB = std::max(kReserveMin, kReserveFraction * totalRamGB);
+  n.reserveGB = t == MemoryTier::Low ? kReserveLow : std::max(kReserveMin, kReserveFraction * totalRamGB);
   n.gb = n.pinnedGB + n.workerGB + n.stagingGB + n.reserveGB;
   return n;
 }

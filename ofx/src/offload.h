@@ -41,7 +41,9 @@ struct RamNeed {
   double reserveGB = 0.0;  // left for Flame
 };
 // frames x width x height: the staged crop; totalRamGB sizes the reserve for Flame.
-RamNeed estimateHostRam(Offload o, int frames, int width, int height, double totalRamGB);
+// t: the reserve kept free for Flame is max(4 GB, 10 % of RAM) for Balanced, 0.25 GB for Low Memory (RAM and
+// Disk; user, 2026-12-05).
+RamNeed estimateHostRam(MemoryTier t, Offload o, int frames, int width, int height, double totalRamGB);
 
 // Host-RAM verdict for an offload run (ofx/MEMORY.md; user, 2026-12-05): pinned weights cannot be swapped,
 // so a need above what is free now (an idle resident worker's memory counted as free) is refused, no

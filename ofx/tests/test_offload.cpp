@@ -33,20 +33,24 @@ static int autoSize(bool offload, int w, int h, int frames, double available, bo
 
 int main() {
   // Host RAM: RAM mode pins every block, Disk only a few slots; staging grows with the clip.
-  const RamNeed ram = estimateHostRam(Offload::Ram, 145, 1920, 1080, 64.0);
-  const RamNeed disk = estimateHostRam(Offload::Disk, 145, 1920, 1080, 64.0);
-  const RamNeed off = estimateHostRam(Offload::Off, 145, 1920, 1080, 64.0);
+  const RamNeed ram = estimateHostRam(MemoryTier::Balanced, Offload::Ram, 145, 1920, 1080, 64.0);
+  const RamNeed disk = estimateHostRam(MemoryTier::Low, Offload::Disk, 145, 1920, 1080, 64.0);
+  const RamNeed off = estimateHostRam(MemoryTier::Fast, Offload::Off, 145, 1920, 1080, 64.0);
   std::printf("HD 145 on 64 GB: RAM %.1f (pinned %.1f worker %.1f staging %.1f reserve %.1f), Disk %.1f, Off %.1f\n",
               ram.gb, ram.pinnedGB, ram.workerGB, ram.stagingGB, ram.reserveGB, disk.gb, off.gb);
   check(ram.pinnedGB > 27.0 && disk.pinnedGB < 4.0 && off.pinnedGB == 0.0, "pinned: RAM all blocks, Disk slots");
   check(near(ram.gb, ram.pinnedGB + ram.workerGB + ram.stagingGB + ram.reserveGB), "parts add up");
   check(near(ram.stagingGB, 145 * 1920.0 * 1080 * 8 / 1073741824.0), "staging = fp16 RGB + fp16 matte per pixel");
-  check(estimateHostRam(Offload::Ram, 600, 1920, 1080, 64.0).stagingGB > 4 * ram.stagingGB * 0.99,
+  check(estimateHostRam(MemoryTier::Balanced, Offload::Ram, 600, 1920, 1080, 64.0).stagingGB > 4 * ram.stagingGB * 0.99,
         "staging covers the whole clip");
-  check(near(ram.reserveGB, 6.4) && near(estimateHostRam(Offload::Ram, 1, 64, 64, 16.0).reserveGB, 4.0),
-        "reserve for Flame: 10 % of RAM, at least 4 GB");
+  check(near(ram.reserveGB, 6.4) &&
+            near(estimateHostRam(MemoryTier::Balanced, Offload::Ram, 1, 64, 64, 16.0).reserveGB, 4.0),
+        "reserve for Flame, Balanced: 10 % of RAM, at least 4 GB");
+  check(near(estimateHostRam(MemoryTier::Low, Offload::Ram, 33, 1920, 1080, 64.0).reserveGB, 0.25) &&
+            near(disk.reserveGB, 0.25),
+        "reserve for Flame, Low Memory (RAM and Disk): 0.25 GB");
   // The case that motivated 82 (a 16 GB card, 64 GB RAM, 720p): RAM offload must fit the host.
-  check(estimateHostRam(Offload::Ram, 155, 1280, 720, 64.0).gb < 64.0 - 8.0, "720p x 155 RAM offload fits 64 GB");
+  check(estimateHostRam(MemoryTier::Balanced, Offload::Ram, 155, 1280, 720, 64.0).gb < 64.0 - 8.0, "720p x 155 RAM offload fits 64 GB");
 
   // Simulation: a smaller card keeps what others use.
   VramInfo real;
@@ -229,10 +233,19 @@ int main() {
     auto name = [](RamVerdict v) {
       return v == RamVerdict::ShortTotal ? "short total" : v == RamVerdict::ShortNow ? "short now" : "fits";
     };
+    // Low Memory's needs (reserve 0.25 GB): HD x 33 RAM 39.8 / Disk 8.8 GB, 720p x 33 RAM 37.9 / Disk 6.9 GB.
+    for (int hd : {1, 0}) {
+      const int w = hd ? 1920 : 1280, h = hd ? 1080 : 720;
+      const RamNeed ram = estimateHostRam(MemoryTier::Low, Offload::Ram, 33, w, h, 64.0);
+      const RamNeed disk = estimateHostRam(MemoryTier::Low, Offload::Disk, 33, w, h, 64.0);
+      std::printf("     Low %s x 33: RAM need %.2f GB, Disk need %.2f GB\n", hd ? "HD" : "720p", ram.gb, disk.gb);
+      check(near(ram.gb, hd ? 39.84 : 37.85, 0.05) && near(disk.gb, hd ? 8.84 : 6.85, 0.05),
+            "Low x 33 needs: the reported boundaries");
+    }
     for (double sim : {24.0, 32.0, 48.0, 64.0}) {
       const HostRam r = simulateRam(real, sim);
-      const RamNeed ram = estimateHostRam(Offload::Ram, 33, 1920, 1080, r.totalGB);
-      const RamNeed disk = estimateHostRam(Offload::Disk, 33, 1920, 1080, r.totalGB);
+      const RamNeed ram = estimateHostRam(MemoryTier::Low, Offload::Ram, 33, 1920, 1080, r.totalGB);
+      const RamNeed disk = estimateHostRam(MemoryTier::Low, Offload::Disk, 33, 1920, 1080, r.totalGB);
       const RamVerdict vr = ramVerdict(ram.gb, r.availableGB, r.totalGB, r.ok);
       const RamVerdict vd = ramVerdict(disk.gb, r.availableGB, r.totalGB, r.ok);
       std::printf("     sim %.0f GB: RAM need %.1f (%s), Disk need %.1f (%s), free %.1f\n", sim, ram.gb, name(vr),
@@ -240,8 +253,7 @@ int main() {
       if (sim <= 32.0) check(vr == RamVerdict::ShortTotal, "24/32 GB machine: RAM offload refused (total)");
       if (sim == 48.0) check(vr == RamVerdict::ShortNow, "48 GB machine, 34 free: RAM offload refused (now)");
       if (sim == 64.0) check(vr == RamVerdict::Fits, "64 GB machine, 50 free: RAM offload fits");
-      if (sim == 24.0) check(vd == RamVerdict::ShortNow, "24 GB machine: Disk refused (12.6 > 10 free, < total)");
-      if (sim == 32.0) check(vd == RamVerdict::Fits, "32 GB machine: Disk fits (18 free)");
+      check(vd == RamVerdict::Fits, "Disk fits from 24 GB (10 free > 8.8)");
     }
   }
 

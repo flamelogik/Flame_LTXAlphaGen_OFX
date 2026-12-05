@@ -155,29 +155,33 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
 - Auto chunk size uses the tier's estimate (longest that fits: with offload every chunk streams all weights
   each step, so fewer chunks is faster).
 - **Host RAM check** (`offload.*`, offload on only): pinned (RAM 34.5 GB while loading / 27 GB after; Disk 3.5) +
-  worker + staged frames and results (8 B per pixel·frame) + max(4 GB, 10 % of RAM) for Flame vs `MemAvailable`
+  worker + staged frames and results (8 B per pixel·frame) + kept for Flame (Balanced max(4 GB, 10 % of RAM);
+  Low Memory, RAM and Disk, 0.25 GB: user, 2026-12-05, a last resort for small machines) vs `MemAvailable`
   + a resident worker's `rss_gb`. Auto and the offer only take a tier whose host need fits. **Refusal only**
   (user, 2026-12-05; no Yes/No: pinned memory can't be swapped, so "process anyway" would starve Flame):
   `ramVerdict` need > available = refused (a popup, a footer, no job, nothing staged; the Disk path against
   its own need); ShortTotal (need > the machine's total, a simulated total counts) says the computer is too
-  small, ShortNow says close other applications. HD × 33 Low needs ~43.6 GB: refused on 32 GB (total) and on
-  48 GB with 34 free (now). **Estimate vs measured** (worker side = pinned + worker term, without staging
+  small, ShortNow says close other applications. Low × 33 needs: HD RAM 39.8 / Disk 8.8 GB, 720p RAM 37.9 /
+  Disk 6.9 GB (free RAM must be at least that). HD RAM: refused on 24/32 GB (total) and on 48 GB with 34 free
+  (now), fits on 64 GB with 50 free; HD Disk fits from 24 GB (10 free). **Estimate vs measured** (worker side = pinned + worker term, without staging
   and the Flame reserve): 720p × 33 37.4 GB vs RssAnon 36 while loading (worker/MEMORY.md): 1.4 GB (4 %)
   high; HD × 33 39.1 vs ≥ 33.4 anon when the 32 GB cgroup killed it mid-load (a lower bound only); HD × 145
   49.5 vs 42 measured max: 7.5 GB (18 %) high, from the worker term (0.045 GB per Mpx·frame, sized from
   GPU-only runs). Not changed: the error is on the safe side and grows only for long HD chunks.
 - **Dialogs** (user, 2026-12-05, after a Flame test that showed the Disk and GPU questions one after the other):
-  **one question per Process.** The refusal is a separate error and wins (no question). Everything else (the
-  Disk time warning, the GPU may-not-fit warning, the tier/precision offer) is collected: one short line per
-  issue under a headline that states the question ("Start processing despite this warning?" / "... these
-  warnings?" / "Switch to <tier> mode for this clip?"); the last lines repeat it ("Start processing anyway?" /
-  "Switch to <tier> and process?") and say what the buttons do ("(Yes = start processing. No = cancel.)"):
-  OFX cannot relabel Flame's Yes/No (`sendMessage` has no labels, ofxsImageEffect.h:1053). The offer stands
-  alone (it only arises without offload); a Disk alternative adds its slow line to it; after its Yes the
-  re-planned preflight does not ask again (`agreed`, logged). Plain words, only numbers a user knows; the parts
-  go to the log. "Memory is set to Auto; the faster modes need more GPU memory than is free." only when Auto
-  chose a slower tier; "(Simulation on: GPU x GB, RAM y GB)" last, only with the simulation on. The refusal
-  ends with "If you must run it on this computer, see "Running with little memory" in the README."
+  **one question per Process, asked last.** The refusal is a separate error and wins (no question). Everything
+  else (the Disk time warning, the GPU may-not-fit warning, the tier/precision offer) is collected under a plain
+  headline (the issue's own: "This clip may not fit in GPU memory" / "Low Memory mode will be very slow on this
+  computer"; several: "Warnings before processing"; the offer: "This clip may not fit in <tier> mode"), one
+  short line per issue, then the question and the buttons as the last lines ("Start processing anyway?" /
+  "Switch to <tier> and process?", then "(Yes = start processing. No = cancel.)"): OFX cannot relabel Flame's
+  Yes/No (`sendMessage` has no labels, ofxsImageEffect.h:1053). The offer stands alone (it only arises without
+  offload); a Disk alternative adds its slow line to it; after its Yes the re-planned preflight does not ask
+  again (`agreed`, logged). Plain words, only numbers a user knows; the parts go to the log. Right after the
+  headline, only when Auto chose a slower tier: "<tier> mode was chosen automatically: the GPU does not have
+  enough free memory for the faster modes." (or "there is not enough free memory ..." when a faster tier was
+  skipped for host RAM). "(Simulation on: GPU x GB, RAM y GB)" last of all, only with the simulation on. The
+  refusal ends with "If you must run it on this computer, see "Running with little memory" in the README."
 - **Worker OOM priority:** the worker writes 1000 to `/proc/self/oom_score_adj` at start (`oslayer.prefer_oom_kill`,
   Linux; one INFO line; macOS untouched). Raising needs no privilege: checked as a normal user on the test box
   (`echo 1000 > /proc/self/oom_score_adj` then read back 1000, kernel 5.14, Rocky 9; pytest does the same).

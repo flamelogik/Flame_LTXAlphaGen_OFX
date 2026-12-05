@@ -1151,11 +1151,11 @@ void testMemoryTiers(Ctx& c) {
     const std::string log = logSince(mark);
     CHECK(j.state == "none" && asked(*in, m, "may not fit in GPU memory"), "macOS 16 GB simulated: the warning, No");
     const std::string q = lastQuestion(*in, m);
-    CHECK(q.rfind("Start processing despite this warning?\n\n- It may not fit in GPU memory: it needs about ", 0) == 0 &&
+    CHECK(q.rfind("This clip may not fit in GPU memory\n\n- It may not fit in GPU memory: it needs about ", 0) == 0 &&
               contains(q, "If not, the Mac slows down badly") &&
               endsWith(q, "\n\nStart processing anyway?\n(Yes = start processing. No = cancel.)\n\n(Simulation on: GPU "
                           "16.0 GB, RAM real)"),
-          "the warning: the question first and last, Yes/No, simulation line: " + q);
+          "the warning: headline, the question last, Yes/No, simulation line: " + q);
     CHECK(!asked(*in, m, "With Memory"), "macOS: no tier offered");
     CHECK(contains(log, "memory fast, offload off"), "macOS: runs as Fast");
     in->setInt("memoryTier", 0);
@@ -1184,12 +1184,12 @@ void testMemoryTiers(Ctx& c) {
     const std::string log = logSince(mark);
     const std::string q = lastQuestion(*in, m);
     CHECK(questions(*in, m) == 1 &&
-              q.rfind("Switch to Balanced mode for this clip?\n\n- It may not fit in GPU memory in Fast mode: it needs "
-                      "about ", 0) == 0 &&
-              contains(q, " GB free.\n- Balanced mode needs less and runs a bit slower, in fp8.\n\nSwitch to Balanced and "
+              q.rfind("This clip may not fit in Fast mode\n\n- It needs about ", 0) == 0 &&
+              contains(q, " GB of GPU memory, ") &&
+              contains(q, " GB are free.\n- Balanced mode needs less and runs a bit slower, in fp8.\n\nSwitch to Balanced and "
                           "process?\n(Yes = switch to Balanced and process. No = cancel.)\n\n(Simulation on: GPU 16.0 GB, "
                           "RAM 64.0 GB)") &&
-              !contains(q, "Memory is set to Auto"),
+              !contains(q, "chosen automatically"),
           "bf16: Balanced offered, one question (Auto chose Fast: no Auto line): " + q);
     CHECK(j.state == "done" && contains(log, "offload=ram"), "Yes: the job runs with RAM offload: " + j.state);
     CHECK(in->getInt("memoryTier") == 0 && in->getInt("precision") == 1, "Yes: node stays Auto, Precision fp8");
@@ -1214,7 +1214,7 @@ void testMemoryTiers(Ctx& c) {
     Job j = runJob(*in, c.jobTimeout());
     CHECK(questions(*in, m) == 1 && asked(*in, m, "(Yes = switch to Balanced and process. No = cancel.)"),
           "Fast node: Balanced offered, one question");
-    CHECK(!contains(lastQuestion(*in, m), "Memory is set to Auto"), "explicit tier: no Auto note");
+    CHECK(!contains(lastQuestion(*in, m), "chosen automatically"), "explicit tier: no Auto line");
     CHECK(j.state == "done", "Yes: the job runs: " + j.state + " " + j.message);
     CHECK(in->getInt("memoryTier") == 2 && in->getInt("precision") == 1, "Yes: node set to Balanced, fp8");
     CHECK(!in->enabled("precision"), "Balanced: Precision disabled");
@@ -1271,12 +1271,12 @@ void testMemoryTiers(Ctx& c) {
     CHECK(asked(*in, m, "about 40 minutes per chunk"), "flag on: Disk with the time warning");
     const std::string q = lastQuestion(*in, m);
     CHECK(questions(*in, m) == 1 &&
-              q.rfind("Start processing despite this warning?\n\n- Very slow: this computer has too little free RAM (",
-                      0) == 0 &&
+              q.rfind("Low Memory mode will be very slow on this computer\n\n- Very slow: this computer has too "
+                      "little free RAM (", 0) == 0 &&
               contains(q, " of 32.0 GB) to hold the model") &&
               endsWith(q, "\n\nStart processing anyway?\n(Yes = start processing. No = cancel.)\n\n(Simulation on: GPU "
                           "12.0 GB, RAM 32.0 GB)"),
-          "the Disk question: one, the question first and last, simulation line: " + q);
+          "the Disk question: one, headline, the question last, simulation line: " + q);
     CHECK(j.state == "done" && contains(log, "offload=disk"), "Yes: the worker gets --offload disk: " + j.state);
   }
   {
@@ -1288,11 +1288,11 @@ void testMemoryTiers(Ctx& c) {
     Job j = runJob(*in, c.jobTimeout());
     const std::string q = lastQuestion(*in, m);
     CHECK(questions(*in, m) == 1, "Disk + GPU: exactly one question: " + std::to_string(questions(*in, m)));
-    CHECK(q.rfind("Start processing despite these warnings?\n\n- Very slow: ", 0) == 0 &&
+    CHECK(q.rfind("Warnings before processing\n\n- Very slow: ", 0) == 0 &&
               contains(q, "\n- It may not fit in GPU memory: it needs about ") &&
               endsWith(q, "\n\nStart processing anyway?\n(Yes = start processing. No = cancel.)\n\n(Simulation on: GPU "
                           "4.0 GB, RAM 32.0 GB)"),
-          "Disk + GPU: both lines, the question first and last: " + q);
+          "Disk + GPU: both lines, the question last: " + q);
     CHECK(j.state == "none", "No: no job");
   }
   {
@@ -1315,8 +1315,11 @@ void testMemoryTiers(Ctx& c) {
     Job j = runJob(*in, c.jobTimeout());
     const std::string e = refused(*in, m);
     CHECK(j.state == "none" && !asked(*in, m, ""), "24 GB RAM: no question, no job");
-    CHECK(e.rfind("Not enough memory for Low Memory mode\n\nMemory is set to Auto; the faster modes need more GPU "
-                  "memory than is free.\n\nThis mode needs about ", 0) == 0,
+    // Why Auto skipped Balanced depends on the real card (GPU, or the host RAM once Balanced fits the GPU).
+    CHECK((e.rfind("Not enough memory for Low Memory mode\n\nLow Memory mode was chosen automatically: the GPU does "
+                   "not have enough free memory for the faster modes.\n\nThis mode needs about ", 0) == 0 ||
+           e.rfind("Not enough memory for Low Memory mode\n\nLow Memory mode was chosen automatically: there is not "
+                   "enough free memory for the faster modes.\n\nThis mode needs about ", 0) == 0),
           "24 GB RAM: the refusal headline, then the Auto line: " + e);
     CHECK(contains(e, "This computer has 24.0 GB, which is not enough for this mode."), "24 GB RAM: total not enough");
     CHECK(contains(e, "If you must run it on this computer, see \"Running with little memory\" in the README.") &&
