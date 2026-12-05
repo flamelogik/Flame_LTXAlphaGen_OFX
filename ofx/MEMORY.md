@@ -125,7 +125,8 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   offer; Fast → Balanced offer, No cancels after one question; host-RAM refusal at 16 and 28 GB (total) and
   44 GB (free now: close other applications), no question; Low with the flag on (Disk, 32 GB: the time warning);
   Auto on 12 GB / 24 GB RAM: the refusal with the Auto line, the README pointer and the simulation line, footer,
-  nothing staged; the dialog texts (headline, Yes/No line, simulation line last); Save Default; old Offload values; a saved Unload off on a 28 GB card where Fast fits only unloaded,
+  nothing staged; Disk + a 4 GB card: both warnings in exactly one question; the dialog texts (question first and
+  last, the Yes/No line, simulation line last); Save Default; old Offload values; a saved Unload off on a 28 GB card where Fast fits only unloaded,
   explicit Fast and Auto: the log line, the plan and manifest `unload=True`, the node and config unchanged;
   macOS: disabled, runs as Fast). ctest `offload` also covers `effectiveUnload` / `chooseChunk` (a 32 GB
   simulated card, a 96 GB card with Flame holding 40 GB, an idle resident worker, offload) and `ramVerdict`
@@ -165,13 +166,18 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   high; HD × 33 39.1 vs ≥ 33.4 anon when the 32 GB cgroup killed it mid-load (a lower bound only); HD × 145
   49.5 vs 42 measured max: 7.5 GB (18 %) high, from the worker term (0.045 GB per Mpx·frame, sized from
   GPU-only runs). Not changed: the error is on the safe side and grows only for long HD chunks.
-- **Dialogs** (user, 2026-12-05; all preflight dialogs): plain words, only numbers a user knows (need, free,
-  total); the parts (pinned, worker, staging, kept for Flame) go to the log only. A headline ("Not enough
-  memory for <tier> mode", tier without its GB range); "Memory is set to Auto; the faster modes need more GPU
-  memory than is free." only when Auto chose a slower tier; one or two sentences; what Yes and No do ("Yes =
-  process anyway. No = cancel." / "Yes = switch to <tier> (fp8) and process. No = cancel."); "(Simulation on:
-  GPU x GB, RAM y GB)" last, only with the simulation on. The refusal has no Yes/No and ends with "If you must
-  run it on this computer, see "Running with little memory" in the README."
+- **Dialogs** (user, 2026-12-05, after a Flame test that showed the Disk and GPU questions one after the other):
+  **one question per Process.** The refusal is a separate error and wins (no question). Everything else (the
+  Disk time warning, the GPU may-not-fit warning, the tier/precision offer) is collected: one short line per
+  issue under a headline that states the question ("Start processing despite this warning?" / "... these
+  warnings?" / "Switch to <tier> mode for this clip?"); the last lines repeat it ("Start processing anyway?" /
+  "Switch to <tier> and process?") and say what the buttons do ("(Yes = start processing. No = cancel.)"):
+  OFX cannot relabel Flame's Yes/No (`sendMessage` has no labels, ofxsImageEffect.h:1053). The offer stands
+  alone (it only arises without offload); a Disk alternative adds its slow line to it; after its Yes the
+  re-planned preflight does not ask again (`agreed`, logged). Plain words, only numbers a user knows; the parts
+  go to the log. "Memory is set to Auto; the faster modes need more GPU memory than is free." only when Auto
+  chose a slower tier; "(Simulation on: GPU x GB, RAM y GB)" last, only with the simulation on. The refusal
+  ends with "If you must run it on this computer, see "Running with little memory" in the README."
 - **Worker OOM priority:** the worker writes 1000 to `/proc/self/oom_score_adj` at start (`oslayer.prefer_oom_kill`,
   Linux; one INFO line; macOS untouched). Raising needs no privilege: checked as a normal user on the test box
   (`echo 1000 > /proc/self/oom_score_adj` then read back 1000, kernel 5.14, Rocky 9; pytest does the same).

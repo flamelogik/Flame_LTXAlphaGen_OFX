@@ -320,8 +320,9 @@ While a job runs, the frames show `PROCESSING`. You can keep working in Flame, b
 GPU-heavy work while processing.
 
 **Before a job starts**, the plugin estimates the GPU memory the clip needs from its size and
-frame count. If that is more than is free (minus the VRAM Reserve), it asks whether to continue,
-and lists what Flame and other applications hold on the GPU. The estimate errs on the safe side.
+frame count. If that is more than is free (minus the VRAM Reserve), it asks whether to continue.
+It asks at most once per Process: one question lists every warning (for example also a very slow
+Low Memory mode), and Yes starts processing. The estimate errs on the safe side.
 If you continue and the GPU really runs out, the job stops with an out-of-memory error; Flame is
 not affected.
 

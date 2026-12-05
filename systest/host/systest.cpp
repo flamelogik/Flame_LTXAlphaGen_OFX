@@ -1024,7 +1024,7 @@ void testPrepWindow(Ctx& c) {
     errors |= in->messages[i].type == kOfxMessageError;
   }
   if (!asked) throw Skip("no GPU memory information on this machine: no question to cancel during");
-  CHECK(contains(shown, "# GPU memory warning: answer the question in Flame"), "the window named the question: " + shown);
+  CHECK(contains(shown, "# Memory warning: answer the question in Flame"), "the window named the question: " + shown);
   CHECK(cancelSeen, "the window reported Cancel");
   sleepMs(1000);  // a job, had one been launched, writes its status file at once
   CHECK(jobFiles(*in) == jobsBefore, "Cancel: no job launched");
@@ -1151,10 +1151,11 @@ void testMemoryTiers(Ctx& c) {
     const std::string log = logSince(mark);
     CHECK(j.state == "none" && asked(*in, m, "may not fit in GPU memory"), "macOS 16 GB simulated: the warning, No");
     const std::string q = lastQuestion(*in, m);
-    CHECK(q.rfind("This clip may not fit in GPU memory\n\nIt needs about ", 0) == 0 &&
-              contains(q, "\n\nYes = process anyway. No = cancel.\n\n(Simulation on: GPU 16.0 GB, RAM real)") &&
-              endsWith(q, "(Simulation on: GPU 16.0 GB, RAM real)"),
-          "the warning: headline first, Yes/No line, simulation line last: " + q);
+    CHECK(q.rfind("Start processing despite this warning?\n\n- It may not fit in GPU memory: it needs about ", 0) == 0 &&
+              contains(q, "If not, the Mac slows down badly") &&
+              endsWith(q, "\n\nStart processing anyway?\n(Yes = start processing. No = cancel.)\n\n(Simulation on: GPU "
+                          "16.0 GB, RAM real)"),
+          "the warning: the question first and last, Yes/No, simulation line: " + q);
     CHECK(!asked(*in, m, "With Memory"), "macOS: no tier offered");
     CHECK(contains(log, "memory fast, offload off"), "macOS: runs as Fast");
     in->setInt("memoryTier", 0);
@@ -1182,11 +1183,14 @@ void testMemoryTiers(Ctx& c) {
     Job j = runJob(*in, c.jobTimeout());
     const std::string log = logSince(mark);
     const std::string q = lastQuestion(*in, m);
-    CHECK(q.rfind("This clip may not fit in GPU memory in Fast mode\n\nIt needs about ", 0) == 0 &&
-              contains(q, "GB are free. Balanced mode needs less and runs a bit slower.\n\nYes = switch to Balanced "
-                          "(fp8) and process. No = cancel.\n\n(Simulation on: GPU 16.0 GB, RAM 64.0 GB)") &&
+    CHECK(questions(*in, m) == 1 &&
+              q.rfind("Switch to Balanced mode for this clip?\n\n- It may not fit in GPU memory in Fast mode: it needs "
+                      "about ", 0) == 0 &&
+              contains(q, " GB free.\n- Balanced mode needs less and runs a bit slower, in fp8.\n\nSwitch to Balanced and "
+                          "process?\n(Yes = switch to Balanced and process. No = cancel.)\n\n(Simulation on: GPU 16.0 GB, "
+                          "RAM 64.0 GB)") &&
               !contains(q, "Memory is set to Auto"),
-          "bf16: Balanced offered (Auto chose Fast: no Auto line): " + q);
+          "bf16: Balanced offered, one question (Auto chose Fast: no Auto line): " + q);
     CHECK(j.state == "done" && contains(log, "offload=ram"), "Yes: the job runs with RAM offload: " + j.state);
     CHECK(in->getInt("memoryTier") == 0 && in->getInt("precision") == 1, "Yes: node stays Auto, Precision fp8");
   }
@@ -1197,7 +1201,7 @@ void testMemoryTiers(Ctx& c) {
     in->replies = {Reply::No};
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
-    CHECK(j.state == "none" && questions(*in, m) == 1 && asked(*in, m, "Yes = switch to Balanced (fp8)"),
+    CHECK(j.state == "none" && questions(*in, m) == 1 && asked(*in, m, "Switch to Balanced and process?"),
           "Fast node, offer, No: cancelled after one question: " + j.state);
     CHECK(in->getInt("memoryTier") == 1, "No: the node keeps Fast");
   }
@@ -1208,7 +1212,8 @@ void testMemoryTiers(Ctx& c) {
     in->replies = {Reply::Yes};
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
-    CHECK(asked(*in, m, "Yes = switch to Balanced (fp8) and process. No = cancel."), "Fast node: Balanced offered");
+    CHECK(questions(*in, m) == 1 && asked(*in, m, "(Yes = switch to Balanced and process. No = cancel.)"),
+          "Fast node: Balanced offered, one question");
     CHECK(!contains(lastQuestion(*in, m), "Memory is set to Auto"), "explicit tier: no Auto note");
     CHECK(j.state == "done", "Yes: the job runs: " + j.state + " " + j.message);
     CHECK(in->getInt("memoryTier") == 2 && in->getInt("precision") == 1, "Yes: node set to Balanced, fp8");
@@ -1265,10 +1270,30 @@ void testMemoryTiers(Ctx& c) {
     const std::string log = logSince(mark);
     CHECK(asked(*in, m, "about 40 minutes per chunk"), "flag on: Disk with the time warning");
     const std::string q = lastQuestion(*in, m);
-    CHECK(q.rfind("Low Memory mode will be very slow on this computer\n\nThis computer has 32.0 GB of RAM, ", 0) == 0 &&
-              contains(q, "Yes = process anyway (slowly). No = cancel.\n\n(Simulation on: GPU 12.0 GB, RAM 32.0 GB)"),
-          "the Disk question: headline, Yes/No, simulation line: " + q);
+    CHECK(questions(*in, m) == 1 &&
+              q.rfind("Start processing despite this warning?\n\n- Very slow: this computer has too little free RAM (",
+                      0) == 0 &&
+              contains(q, " of 32.0 GB) to hold the model") &&
+              endsWith(q, "\n\nStart processing anyway?\n(Yes = start processing. No = cancel.)\n\n(Simulation on: GPU "
+                          "12.0 GB, RAM 32.0 GB)"),
+          "the Disk question: one, the question first and last, simulation line: " + q);
     CHECK(j.state == "done" && contains(log, "offload=disk"), "Yes: the worker gets --offload disk: " + j.state);
+  }
+  {
+    // Disk AND a GPU that is too small even for Low Memory (4 GB card): both warnings in ONE question (user,
+    // 2026-12-05: the Flame test showed two in a row); No cancels.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "4"), r("LTXAG_SIM_RAM_GB", "32"), d("LTXAG_OFFLOAD_DISK", "1");
+    in->replies = {Reply::No};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string q = lastQuestion(*in, m);
+    CHECK(questions(*in, m) == 1, "Disk + GPU: exactly one question: " + std::to_string(questions(*in, m)));
+    CHECK(q.rfind("Start processing despite these warnings?\n\n- Very slow: ", 0) == 0 &&
+              contains(q, "\n- It may not fit in GPU memory: it needs about ") &&
+              endsWith(q, "\n\nStart processing anyway?\n(Yes = start processing. No = cancel.)\n\n(Simulation on: GPU "
+                          "4.0 GB, RAM 32.0 GB)"),
+          "Disk + GPU: both lines, the question first and last: " + q);
+    CHECK(j.state == "none", "No: no job");
   }
   {
     // Auto on a 10 GB card with 64 GB RAM: Fast and Balanced don't fit, Low Memory does.
