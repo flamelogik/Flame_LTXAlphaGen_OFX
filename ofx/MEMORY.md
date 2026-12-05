@@ -71,7 +71,12 @@ Replaces the unreleased Offload Off / RAM / Disk dropdown (user, 2026-12-05). Pa
   12 GB, 11.7 under 8). (2) Low never keeps the streaming wrapper: job.py sends `rebuild_transformer` (as Unload
   on), so ~2.4 GB more is free for the decode. A/B under 8 GB, HD 2 × 33: kept → chunk 2 `too_large` (the
   native plan found no tile either); rebuilt → both ran (single chunks: bit-identical). A server that keeps
-  the wrapper restarts for a Low request (`request_matches`).
+  the wrapper restarts for a Low request (`request_matches`). The rebuild re-pins the weights from the model
+  file each chunk: free while the file is in the page cache (2 × 33 HD in a 56 GB cgroup: 47.8 / 50.0 s per
+  chunk, as without one), but **OPEN/UNVERIFIED**: a machine whose RAM can't cache the 42 GB file next to the
+  27 GB pinned (~64 GB and less) would re-read it per chunk (cold build 323 s at 0.12 GB/s on the test box;
+  ~15 s from NVMe). If that bites, Low could keep the wrapper and drop it only when the next chunk's
+  native floor doesn't fit.
 - **Auto** (`pickAutoTier`): Fast, Balanced, Low Memory in that order; the first whose GPU estimate fits at the
   chunk size Chunk Size would take (Auto chunking: the longest that fits) and whose host-RAM need fits.
   Nothing fits on the GPU: Low Memory, and the preflight's Yes/No warning appears (never silent). Logged per

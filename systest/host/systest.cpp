@@ -1099,7 +1099,7 @@ void testMemoryTiers(Ctx& c) {
   c.readyConfig(in.get());
   in->setDouble("headroomGB", 1.0);
   in->setInt("chunkSize", 0);  // Auto
-  in->setInt("precision", 1);  // fp8: what a small card gets by default (34)
+  in->setInt("precision", c.mac ? 0 : 1);  // fp8: what a small card gets by default (34); bf16 on a Mac
   CHECK(in->getInt("memoryTier") == 0, "new node: Memory Auto");
   {
     // A big simulated card: Auto picks Fast (GPU-only), the longest chunk, no question.
@@ -1110,15 +1110,14 @@ void testMemoryTiers(Ctx& c) {
     CHECK(j.state == "done", "200 GB simulated: job runs: " + j.state + " " + j.message);
     CHECK(!asked(*in, m, ""), "200 GB simulated: no question");
     CHECK(contains(log, "SIMULATION ACTIVE"), "the simulation is logged loudly");
-    CHECK(contains(log, "memory auto -> Fast (32 GB+)") && contains(log, "memory fast, offload off"),
-          "200 GB: Auto picks Fast, offload off");
+    CHECK((c.mac || contains(log, "memory auto -> Fast (32 GB+)")) && contains(log, "memory fast, offload off"),
+          "200 GB: Auto picks Fast, offload off (macOS: always Fast)");
   }
   if (c.mac) {
     // The tiers are CUDA only: the param is disabled, every tier runs as Fast; the simulation still
     // drives the preflight.
     CHECK(!in->enabled("memoryTier"), "macOS: Memory disabled");
     in->setInt("memoryTier", 2);
-    in->setInt("precision", 0);
     CHECK(in->enabled("precision"), "macOS: Precision stays enabled");
     EnvVar v("LTXAG_SIM_VRAM_GB", "16");
     in->replies = {Reply::No};
