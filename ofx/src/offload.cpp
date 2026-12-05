@@ -63,6 +63,12 @@ RamNeed estimateHostRam(Offload o, int frames, int width, int height, double tot
   return n;
 }
 
+RamVerdict ramVerdict(double needGB, double availableGB, double totalGB, bool ok) {
+  if (!ok) return RamVerdict::Fits;
+  if (needGB > totalGB) return RamVerdict::ShortTotal;
+  return needGB > availableGB ? RamVerdict::ShortNow : RamVerdict::Fits;
+}
+
 double simSetting(const char* env, const UserConfig& cfg, const char* key) {
   const char* e = std::getenv(env);
   double v = 0.0;

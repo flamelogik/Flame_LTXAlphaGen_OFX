@@ -73,7 +73,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np  # noqa: E402
 
-from ltxag_worker import colour, fp16, padding, transport  # noqa: E402
+from ltxag_worker import colour, fp16, oslayer, padding, transport  # noqa: E402
 from ltxag_worker.log import Logger  # noqa: E402
 
 MEMORY_REF = "mem://ltxag-reference"
@@ -911,6 +911,9 @@ def main() -> int:
         print(f"fp16 copy written in {time.time() - t0:.0f} s; {zeros} of {nonzero} nonzero weights "
               f"became 0 ({100.0 * zeros / max(1, nonzero):.5f} %)", flush=True)
         return 0
+    oom = oslayer.prefer_oom_kill()  # ofx/MEMORY.md: Flame must outlive the worker when memory runs out
+    if oom:
+        log.info(oom)
     if "--build-embeddings" in sys.argv:
         bp = argparse.ArgumentParser()
         bp.add_argument("--build-embeddings", required=True)

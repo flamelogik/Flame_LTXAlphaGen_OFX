@@ -372,8 +372,9 @@ Balanced and Low Memory always run in fp8 (Precision shows fp8 and can't be chan
 are the same as with Fast in fp8 for the same chunks (small differences can come from the
 decoder working in smaller pieces when memory is tight). Auto only uses Fast when the clip fits;
 on a bf16 node it asks before switching to fp8. Before each job the plugin checks the computer's
-RAM too: the weights are locked in memory and can't be swapped out, so it asks first if there may
-not be enough left for Flame. As a guide (HD, fp8): Fast needs about 26 GB for 33 frames per chunk
+RAM too: the weights are locked in memory and can't be swapped out, so it refuses to start if
+there is not enough free memory for them and Flame (see
+[Running with little memory](#running-with-little-memory)). As a guide (HD, fp8): Fast needs about 26 GB for 33 frames per chunk
 and 42 GB for 145; Balanced about 14 and 25 GB for 33 and 73 frames; Low Memory ran 33 frames in
 an 8 GB test limit and 73 frames in 16 GB.
 
@@ -388,6 +389,29 @@ an 8 GB test limit and 73 frames in 16 GB.
   minutes without jobs, and when Flame quits. With several Alpha Gen nodes, turn Unload GPU off on
   all but the last node you process. If HD chunks fail on a 48 GB card, turn Unload GPU on (or set
   Memory to Balanced).
+
+#### Running with little memory
+
+Balanced and Low Memory keep the model's weights in the computer's memory (RAM), locked so they
+can't be swapped out: about 35 GB while loading (27.5 GB afterwards), plus the worker (a few GB,
+more for long HD chunks), the staged frames, and memory kept free for Flame. HD with 33 frames per
+chunk needs about 44 GB in total. If less than that is free, Process stops with a message: if the
+computer has enough in total, close other applications and try again; if it has less in total, it
+can't run this mode. On Linux the worker marks itself as the first process to stop when memory runs out,
+so Flame should survive (tested in a memory-limited group with a stand-in for Flame); the job then
+fails with "ended unexpectedly (signal 9)". In a test limited to 32 GB, without Flame, the worker
+was stopped within 10 seconds while loading.
+
+As a last resort there is a much slower mode that reads the weights from the model file on disk
+for every step instead of keeping them in memory (it needs about 3.5 GB for them). It is off by
+default. To allow it, add `offload_disk=1` to `~/.config/ltx-alphagen/config.conf` (or set the
+environment variable `LTXAG_OFFLOAD_DISK=1` before starting Flame); Low Memory then uses it when
+the weights don't fit in memory, and asks first. How slow it is depends on where the model file
+is: it reads about 42 GB per step, so from a RAID at 0.12 GB/s we measured about 40 minutes per
+chunk; from a hard disk or a network share expect the same or worse; from a fast NVMe drive it
+should be a few minutes per chunk (not measured). It is only fast while the whole model file
+stays in the system's file cache, which needs about as much memory as not using it. It is not
+supported, and it has not been measured on a 32 GB machine.
 
 ### Chunking
 

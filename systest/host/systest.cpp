@@ -1084,6 +1084,31 @@ bool asked(Instance& in, size_t from, const std::string& text) {
   return false;
 }
 
+// The text of an error popup (a refusal) since `from`, "" if none.
+std::string refused(Instance& in, size_t from) {
+  for (size_t i = from; i < in.messages.size(); ++i)
+    if (in.messages[i].type == kOfxMessageError) return in.messages[i].text;
+  return "";
+}
+
+// The text of the last question since `from`, "" if none.
+std::string lastQuestion(Instance& in, size_t from) {
+  std::string q;
+  for (size_t i = from; i < in.messages.size(); ++i)
+    if (in.messages[i].type == kOfxMessageQuestion) q = in.messages[i].text;
+  return q;
+}
+
+int questions(Instance& in, size_t from) {
+  int n = 0;
+  for (size_t i = from; i < in.messages.size(); ++i) n += in.messages[i].type == kOfxMessageQuestion;
+  return n;
+}
+
+bool endsWith(const std::string& s, const std::string& tail) {
+  return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+}
+
 struct EnvVar {
   std::string name;
   EnvVar(const char* n, const char* v) : name(n) { setenv(n, v, 1); }
@@ -1125,6 +1150,11 @@ void testMemoryTiers(Ctx& c) {
     Job j = runJob(*in, c.jobTimeout());
     const std::string log = logSince(mark);
     CHECK(j.state == "none" && asked(*in, m, "may not fit in GPU memory"), "macOS 16 GB simulated: the warning, No");
+    const std::string q = lastQuestion(*in, m);
+    CHECK(q.rfind("This clip may not fit in GPU memory\n\nIt needs about ", 0) == 0 &&
+              contains(q, "\n\nYes = process anyway. No = cancel.\n\n(Simulation on: GPU 16.0 GB, RAM real)") &&
+              endsWith(q, "(Simulation on: GPU 16.0 GB, RAM real)"),
+          "the warning: headline first, Yes/No line, simulation line last: " + q);
     CHECK(!asked(*in, m, "With Memory"), "macOS: no tier offered");
     CHECK(contains(log, "memory fast, offload off"), "macOS: runs as Fast");
     in->setInt("memoryTier", 0);
@@ -1151,9 +1181,25 @@ void testMemoryTiers(Ctx& c) {
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
     const std::string log = logSince(mark);
-    CHECK(asked(*in, m, "With Memory Balanced (16-32 GB)"), "bf16: Balanced offered");
+    const std::string q = lastQuestion(*in, m);
+    CHECK(q.rfind("This clip may not fit in GPU memory in Fast mode\n\nIt needs about ", 0) == 0 &&
+              contains(q, "GB are free. Balanced mode needs less and runs a bit slower.\n\nYes = switch to Balanced "
+                          "(fp8) and process. No = cancel.\n\n(Simulation on: GPU 16.0 GB, RAM 64.0 GB)") &&
+              !contains(q, "Memory is set to Auto"),
+          "bf16: Balanced offered (Auto chose Fast: no Auto line): " + q);
     CHECK(j.state == "done" && contains(log, "offload=ram"), "Yes: the job runs with RAM offload: " + j.state);
     CHECK(in->getInt("memoryTier") == 0 && in->getInt("precision") == 1, "Yes: node stays Auto, Precision fp8");
+  }
+  {
+    // An explicit Fast node on that card: offered; No = cancel, nothing else asked.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "64");
+    in->setInt("memoryTier", 1);
+    in->replies = {Reply::No};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    CHECK(j.state == "none" && questions(*in, m) == 1 && asked(*in, m, "Yes = switch to Balanced (fp8)"),
+          "Fast node, offer, No: cancelled after one question: " + j.state);
+    CHECK(in->getInt("memoryTier") == 1, "No: the node keeps Fast");
   }
   {
     // An explicit Fast node on that card: offered; Yes switches the node to Balanced (Precision fp8, disabled).
@@ -1162,43 +1208,66 @@ void testMemoryTiers(Ctx& c) {
     in->replies = {Reply::Yes};
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
-    CHECK(asked(*in, m, "set this node to Memory Balanced"), "Fast node: Balanced offered");
+    CHECK(asked(*in, m, "Yes = switch to Balanced (fp8) and process. No = cancel."), "Fast node: Balanced offered");
+    CHECK(!contains(lastQuestion(*in, m), "Memory is set to Auto"), "explicit tier: no Auto note");
     CHECK(j.state == "done", "Yes: the job runs: " + j.state + " " + j.message);
     CHECK(in->getInt("memoryTier") == 2 && in->getInt("precision") == 1, "Yes: node set to Balanced, fp8");
     CHECK(!in->enabled("precision"), "Balanced: Precision disabled");
   }
   {
-    // Balanced on a 16 GB machine: the pinned weights don't fit the host: asked, No = no job.
+    // Balanced on a 16 GB machine: the pinned weights need more than the machine has: refused, no question.
     EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "16");
-    in->replies = {Reply::No};
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
     const std::string log = logSince(mark);
-    CHECK(asked(*in, m, "may not fit in this computer's memory"), "16 GB RAM: host memory question");
-    CHECK(j.state == "none" && contains(log, "host RAM need"), "No: no job, host RAM need logged");
+    const std::string e = refused(*in, m);
+    CHECK(j.state == "none" && !asked(*in, m, "") && contains(log, "total: refused"),
+          "16 GB RAM: refused without a question, no job");
+    CHECK(e.rfind("Not enough memory for Balanced mode\n\nThis mode needs about ", 0) == 0 &&
+              contains(e, "GB of free RAM. This computer has 16.0 GB, which is not enough for this mode.\n\nIf you "
+                          "must run it on this computer") &&
+              !contains(e, "Close other applications") && !contains(e, "pinned"),
+          "16 GB RAM: the refusal says the total is not enough, no jargon: " + e);
   }
   {
-    // Low Memory with 28 GB RAM and Disk off (the flag): no Disk, the RAM question instead; No.
+    // Balanced on a 44 GB machine: the need (~42 GB) is below the total but above what is free (the rest of
+    // the system keeps its memory): refused too, no question; it says to close other applications.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "44");
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    const std::string e = refused(*in, m);
+    CHECK(j.state == "none" && !asked(*in, m, "") && contains(log, "available: refused"),
+          "44 GB RAM: refused without a question, no job");
+    CHECK(contains(e, "This computer has 44.0 GB, ") && contains(e, " GB of it free right now.\n\nClose other "
+                                                               "applications and try again. If you must run it"),
+          "44 GB RAM: free now vs total, close other applications: " + e);
+  }
+  {
+    // Low Memory with 28 GB RAM and Disk off (the flag): no Disk; RAM needs more than the machine has: refused.
     EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "28"), d("LTXAG_OFFLOAD_DISK", "0");
     in->setInt("memoryTier", 3);
     CHECK(!in->enabled("precision"), "Low Memory: Precision disabled");
-    in->replies = {Reply::No};
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
     const std::string log = logSince(mark);
     CHECK(contains(log, "memory low, offload ram") && contains(log, "disk offload off"), "flag off: Low uses RAM");
-    CHECK(asked(*in, m, "may not fit in this computer's memory") && !asked(*in, m, "read from disk on every step"),
-          "flag off: the RAM question, no Disk");
-    CHECK(j.state == "none", "No: no job");
+    CHECK(!asked(*in, m, "") && contains(refused(*in, m), "Not enough memory for Low Memory mode"),
+          "flag off: refused, no question, no Disk");
+    CHECK(j.state == "none", "refused: no job");
   }
   {
     // The same with the flag on: Low falls back to Disk, with the time warning; Yes runs it.
-    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "28"), d("LTXAG_OFFLOAD_DISK", "1");
+    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "32"), d("LTXAG_OFFLOAD_DISK", "1");
     in->replies = {Reply::Yes};
     const size_t m = in->messages.size();
     Job j = runJob(*in, c.jobTimeout());
     const std::string log = logSince(mark);
     CHECK(asked(*in, m, "about 40 minutes per chunk"), "flag on: Disk with the time warning");
+    const std::string q = lastQuestion(*in, m);
+    CHECK(q.rfind("Low Memory mode will be very slow on this computer\n\nThis computer has 32.0 GB of RAM, ", 0) == 0 &&
+              contains(q, "Yes = process anyway (slowly). No = cancel.\n\n(Simulation on: GPU 12.0 GB, RAM 32.0 GB)"),
+          "the Disk question: headline, Yes/No, simulation line: " + q);
     CHECK(j.state == "done" && contains(log, "offload=disk"), "Yes: the worker gets --offload disk: " + j.state);
   }
   {
@@ -1211,6 +1280,25 @@ void testMemoryTiers(Ctx& c) {
     CHECK(contains(log, "memory auto -> Low Memory (8-16 GB)"), "10 GB: Auto picks Low Memory");
     CHECK(j.state == "done" && !asked(*in, m, ""), "10 GB: runs without a question: " + j.state + " " + j.message);
     CHECK(contains(log, "\"memory\": \"low\"") || contains(log, "memory low"), "the manifest says Low Memory");
+  }
+  {
+    // Auto on a 12 GB card in a 24 GB machine, Disk off: no tier fits; Low Memory's pinned weights need more
+    // than the machine has: refused (no Yes/No), the README pointer, nothing staged, no job.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "24"), d("LTXAG_OFFLOAD_DISK", "0");
+    in->setInt("memoryTier", 0);
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string e = refused(*in, m);
+    CHECK(j.state == "none" && !asked(*in, m, ""), "24 GB RAM: no question, no job");
+    CHECK(e.rfind("Not enough memory for Low Memory mode\n\nMemory is set to Auto; the faster modes need more GPU "
+                  "memory than is free.\n\nThis mode needs about ", 0) == 0,
+          "24 GB RAM: the refusal headline, then the Auto line: " + e);
+    CHECK(contains(e, "This computer has 24.0 GB, which is not enough for this mode."), "24 GB RAM: total not enough");
+    CHECK(contains(e, "If you must run it on this computer, see \"Running with little memory\" in the README.") &&
+              endsWith(e, "(Simulation on: GPU 12.0 GB, RAM 24.0 GB)"),
+          "24 GB RAM: the README pointer, the simulation line last");
+    CHECK(contains(in->persistent, "Running with little memory"), "24 GB RAM: the footer says so");
+    CHECK(stagingLeftovers().empty(), "24 GB RAM: nothing staged");
   }
   {
     // Per-run override (ofx/MEMORY.md): a saved Unload GPU off on a card where Fast fits only without the

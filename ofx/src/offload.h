@@ -43,6 +43,13 @@ struct RamNeed {
 // frames x width x height: the staged crop; totalRamGB sizes the reserve for Flame.
 RamNeed estimateHostRam(Offload o, int frames, int width, int height, double totalRamGB);
 
+// Host-RAM verdict for an offload run (ofx/MEMORY.md; user, 2026-12-05): pinned weights cannot be swapped,
+// so a need above what is free now (an idle resident worker's memory counted as free) is refused, no
+// question. ShortTotal: above the machine's total RAM too (a simulated total counts): no closing of other
+// applications helps. Without RAM numbers (ok false): fits.
+enum class RamVerdict { Fits, ShortNow, ShortTotal };
+RamVerdict ramVerdict(double needGB, double availableGB, double totalGB, bool ok);
+
 // Diagnostics (decision 82, not for end users): $<env> if set, else the user-config key, else 0.
 double simSetting(const char* env, const UserConfig& cfg, const char* key);
 // The card / machine as if it had `simGB` in total: what others already use stays used. 0 = real.

@@ -126,3 +126,18 @@ def process_name(pid: int) -> str:
             return f.read().strip()
     except (OSError, ValueError):
         return ""
+
+
+def prefer_oom_kill(path: str = "/proc/self/oom_score_adj") -> str:
+    """Linux: make this process the OOM killer's first victim (oom_score_adj 1000, the maximum), so a
+    machine that runs out of memory loses the worker, not Flame. Raising it needs no privilege (checked
+    on Rocky 9 as a normal user); lowering below a value set earlier would. Returns a line for the log,
+    "" where there is nothing to do (macOS has no OOM killer of this kind)."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    try:
+        with open(path, "w") as f:
+            f.write("1000")
+        return "oom_score_adj set to 1000: the OOM killer takes this worker before Flame"
+    except OSError as exc:
+        return f"oom_score_adj not set ({exc}); the OOM killer may pick Flame first"

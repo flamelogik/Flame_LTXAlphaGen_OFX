@@ -1262,11 +1262,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return true;
   }
 
-  // Low Memory's Disk fallback reads the 42 GB bf16 file every step (worker/CLAUDE.md 82).
-  static std::string diskTimeText() {
-    return "The model's weights would be read from disk on every step: about 40 minutes per chunk from a "
-           "disk at 0.12 GB/s (measured), a few minutes from fast NVMe, near Balanced speed only while "
-           "the model file stays in the system's file cache.";
+  // A tier's name without its GB range, for the dialogs ("Low Memory", "Balanced").
+  static std::string tierLabel(MemoryTier t) {
+    const std::string n = kMemoryTierNames[int(t)];
+    return n.substr(0, n.find(" ("));
   }
 
   // modelFrames: of the largest chunk, holds included (74/75). clipFrames: all staged frames.
@@ -1306,37 +1305,61 @@ class AlphaGenEffect : public OFX::ImageEffect {
          w, h, modelFrames, est.modelW, est.modelH, est.modelFrames, need, simNeed > 0.0 ? " (simulated)" : "",
          v.freeGB, reusable, head, available, v.ok ? "ok" : "unavailable", diskOK ? "allowed" : "off");
 
-    // Decision 82: pinned offload memory cannot be swapped; ask before it could starve Flame.
+    // The dialogs (user, 2026-12-05): plain words, only numbers a user knows (the parts go to the log).
+    // Headline; with Memory Auto on a slower tier, why; one or two sentences; what Yes and No do; the
+    // simulation, if on.
+    const std::string simLine =
+        simV > 0.0 || simR > 0.0
+            ? "\n\n(Simulation on: GPU " + (simV > 0.0 ? fmtGB(simV) + " GB" : std::string("real")) + ", RAM " +
+                  (simR > 0.0 ? fmtGB(simR) + " GB" : std::string("real")) + ")"
+            : std::string();
+    auto dialog = [&](const std::string& headline, const std::string& body, const std::string& last) {
+      return headline +
+             (autoChose_ ? "\n\nMemory is set to Auto; the faster modes need more GPU memory than is free."
+                         : std::string()) +
+             "\n\n" + body + "\n\n" + last + simLine;
+    };
+    const std::string yesNo = "Yes = process anyway. No = cancel.";
+    const std::string tierName = tierLabel(tier);
+
+    // Decision 82: pinned offload memory cannot be swapped, so a run whose host-RAM need is above what is
+    // free now is refused, no question (user, 2026-12-05). The Disk path is checked against its own need.
     const HostRam hr = ramView();
     const double ramResident = residentWorkerRamGB();
     auto ramFor = [&](Offload o) { return estimateHostRam(o, clipFrames, w, h, hr.totalGB); };
     const double ramAvailable = hr.availableGB + ramResident;
     RamNeed ram;
-    if (offload == Offload::Disk &&
-        !ask("Low Memory: this computer's memory is too small to hold the model's weights (about " +
-                 fmtGB(ramFor(Offload::Ram).gb) + " GB needed, " + fmtGB(ramAvailable) + " GB available).\n\n" +
-                 diskTimeText() + "\n\nProcess anyway?",
-             "Processing with the weights read from disk: very slow."))
-      return Preflight::Cancel;
     if (offload != Offload::Off) {
       ram = ramFor(offload);
       LOGI("preflight: host RAM need %.1f GB (pinned %.1f, worker %.1f, staging %.1f, kept for Flame %.1f); "
            "available %.1f + resident worker %.1f = %.1f of %.1f GB (%s)",
            ram.gb, ram.pinnedGB, ram.workerGB, ram.stagingGB, ram.reserveGB, hr.availableGB, ramResident,
            ramAvailable, hr.totalGB, hr.ok ? "ok" : "unavailable");
-      if (hr.ok && ram.gb > ramAvailable &&
-          !ask(std::string(kMemoryTierNames[int(tier)]) + " may not fit in this computer's memory.\n\nEstimated "
-                   "need: about " + fmtGB(ram.gb) + " GB = " + fmtGB(ram.pinnedGB) + " GB model weights + " +
-                   fmtGB(ram.workerGB) + " GB worker + " + fmtGB(ram.stagingGB) + " GB staged frames + " +
-                   fmtGB(ram.reserveGB) + " GB kept for Flame.\nAvailable: " + fmtGB(ramAvailable) + " GB of " +
-                   fmtGB(hr.totalGB) + " GB.\n\nThe weights are pinned: they cannot be swapped out, so Flame and "
-                   "other applications may slow down badly or be stopped by the system." +
-                   (offload == Offload::Ram && diskOK
-                        ? " Low Memory reads them from disk instead when the memory is short (far slower)."
-                        : std::string()) +
-                   "\n\nProcess anyway?",
-               "Processing although the model's weights may not fit in memory (need ~" + fmtGB(ram.gb) +
-                   " GB, available " + fmtGB(ramAvailable) + " GB)."))
+      const RamVerdict verdict = ramVerdict(ram.gb, ramAvailable, hr.totalGB, hr.ok);
+      if (verdict != RamVerdict::Fits) {
+        const bool total = verdict == RamVerdict::ShortTotal;
+        LOGW("preflight: host RAM need %.1f GB > %.1f GB %s: refused", ram.gb, total ? hr.totalGB : ramAvailable,
+             total ? "total" : "available");
+        error(dialog("Not enough memory for " + tierName + " mode",
+                     "This mode needs about " + fmtGB(ram.gb) + " GB of free RAM. This computer has " +
+                         fmtGB(hr.totalGB) + " GB" +
+                         (total ? ", which is not enough for this mode."
+                                : ", " + fmtGB(ramAvailable) + " GB of it free right now."),
+                     std::string(total ? "" : "Close other applications and try again. ") +
+                         "If you must run it on this computer, see \"Running with little memory\" in the README."));
+        setPersistentMessage(OFX::Message::eMessageError, "",
+                             "Not processed: not enough memory for " + tierName +
+                                 " mode. See \"Running with little memory\" in the README.");
+        return Preflight::Cancel;
+      }
+      if (offload == Offload::Disk &&
+          !ask(dialog("Low Memory mode will be very slow on this computer",
+                      "This computer has " + fmtGB(hr.totalGB) + " GB of RAM, " + fmtGB(ramAvailable) +
+                          " GB of it free: too little to hold the model, so it is read from disk for every step. "
+                          "That takes about 40 minutes per chunk from a typical disk, a few minutes from a fast "
+                          "SSD.",
+                      "Yes = process anyway (slowly). No = cancel."),
+               "Processing with the model read from disk: very slow."))
         return Preflight::Cancel;
     }
 
@@ -1354,32 +1377,27 @@ class AlphaGenEffect : public OFX::ImageEffect {
           if (alt == MemoryTier::Fast && gb <= available && (!hr.ok || ramFor(o).gb <= ramAvailable))
             alt = t, altOff = o, altGB = gb;
         }
-        LOGI("preflight: GPU-only needs %.1f > %.1f GB -> offer %s (offload %s, %.1f GB GPU)", need, available,
-             kMemoryTierKeys[int(alt)], offloadArg(altOff), altGB);
+        LOGI("preflight: GPU-only needs %.1f > %.1f GB -> offer %s (offload %s, %.1f GB GPU, %.1f GB RAM)", need,
+             available, kMemoryTierKeys[int(alt)], offloadArg(altOff), altGB, ramFor(altOff).gb);
         if (alt != MemoryTier::Fast) {
           if (prep_) prep_->set(0.5, "Memory warning: answer the question in Flame", true);
-          const std::string msg =
-              "This clip may not fit in GPU memory: about " + fmtGB(need) + " GB needed, " + fmtGB(available) +
-              " GB available.\n\nWith Memory " + kMemoryTierNames[int(alt)] + " the model's weights stay in " +
-              (altOff == Offload::Ram ? "this computer's memory" : "the model file on disk") +
-              " and stream to the GPU: it needs about " + fmtGB(altGB) + " GB of GPU memory and " +
-              fmtGB(ramFor(altOff).gb) + " GB of host memory (incl. " + fmtGB(ramFor(altOff).reserveGB) +
-              " GB kept for Flame), and runs in fp8." +
-              (altOff == Offload::Disk ? "\n\n" + diskTimeText() : std::string(" Each chunk is a little slower.")) +
-              "\n\nYes: " +
-              (autoNode ? std::string("use it for this run (Precision is set to fp8) and process.")
-                        : "set this node to Memory " + std::string(kMemoryTierNames[int(alt)]) + " (Precision fp8) "
-                          "and process.") +
-              "\nNo: decide without it.";
+          const std::string altName = tierLabel(alt);
+          const std::string msg = dialog(
+              "This clip may not fit in GPU memory in " + tierName + " mode",
+              "It needs about " + fmtGB(need) + " GB; " + fmtGB(available) + " GB are free. " + altName +
+                  (altOff == Offload::Disk ? " mode needs less, but reads the model from disk: much slower."
+                                           : " mode needs less and runs a bit slower."),
+              "Yes = switch to " + altName + " (fp8) and process. No = cancel.");
           const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
           LOGI("preflight: memory tier offered, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
           if (reply == OFX::Message::eMessageReplyYes) {
             switchTo = alt;
             return Preflight::SwitchTier;
           }
+          if (reply == OFX::Message::eMessageReplyNo) return Preflight::Cancel;
         }
       }
-      // Who holds the rest: Flame (this process), our resident worker, everyone else.
+      // Who holds the rest: Flame (this process), our resident worker, everyone else (log only).
       double flame = 0.0, others = 0.0;
       std::string list;
       int listed = 0;
@@ -1396,19 +1414,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
       }
       LOGW("preflight: GPU %.1f GB total, %.1f free; Flame holds %.1f GB, LTX worker %.1f GB, other apps %.1f GB (%s)",
            v.totalGB, v.freeGB, flame, reusable, others, list.c_str());
-      std::string msg = "This clip may not fit in GPU memory.\n\nEstimated need: about " + fmtGB(need) +
-                        " GB (" + effectivePrecision(prec) + ", Memory " + kMemoryTierNames[int(tier)] + ", " +
-                        std::to_string(est.modelW) + "x" + std::to_string(est.modelH) + ", " +
-                        std::to_string(est.modelFrames) + " frames per chunk).\nAvailable: " + fmtGB(available) +
-                        " GB = " + fmtGB(v.freeGB) + " GB free";
-      if (reusable > 0.0) msg += " + " + fmtGB(reusable) + " GB held by the LTX worker";
-      msg += " - " + fmtGB(head) + " GB reserved for Flame.\nIn use on the " + fmtGB(v.totalGB) +
-             " GB GPU: Flame " + fmtGB(flame) + " GB, other apps " + fmtGB(others) + " GB" +
-             (list.empty() ? "" : " (" + list + ")") + ".\n\nThe estimate is conservative, so it may " +
-             (kMps ? "still work; if not, macOS swaps memory to disk and the job (and the Mac) slows down "
-                     "badly. A smaller Chunk Size needs less."  // Metal over-commit swaps (devices.py)
-                   : "still work; if not, the job stops with an out-of-memory error and Flame is not affected.") +
-             (!kMps && prec == 0 ? " fp8 needs about 17 GB less." : "") + "\n\nProcess anyway?";
+      const std::string body =
+          "It needs about " + fmtGB(need) + " GB of GPU memory; " + fmtGB(available) + " GB of the " +
+          fmtGB(v.totalGB) + " GB are free for it. The estimate is cautious, so it may still work; " +
+          (kMps ? "if not, the Mac slows down badly. A smaller Chunk Size needs less."  // Metal over-commit swaps
+                : "if not, the job stops with an error and Flame is not affected.") +
+          (!kMps && prec == 0 ? " With Precision fp8 it needs about 17 GB less." : "");
+      const std::string msg = dialog("This clip may not fit in GPU memory", body, yesNo);
       if (prep_) prep_->set(0.5, "GPU memory warning: answer the question in Flame", true);
       const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
       LOGI("preflight: warning shown, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
@@ -1512,6 +1524,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     bool unload = true;
     double head = 0.0;
     const MemoryTier nodeTier = memoryTier();  // decision 82: Fast on macOS
+    autoChose_ = false;
     MemoryTier tier = nodeTier;
     Offload offload = Offload::Off;
     const bool diskOK = diskOffloadAllowed(cfg, LTXAG_DEV_BUILD);
@@ -1540,6 +1553,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
              kMemoryTierNames[int(tier)]);
         tier = MemoryTier::Fast;
       }
+      autoChose_ = tier != MemoryTier::Fast;  // the faster tiers did not fit on the GPU
       LOGI("memory auto -> %s", kMemoryTierNames[int(tier)]);
     }
     offload = offloadFor(tier, n, roi.box.w, roi.box.h, diskOK);
@@ -1570,6 +1584,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
       LOGI("process: the user chose memory %s%s; planning again", kMemoryTierNames[int(switchTo)],
            nodeTier == MemoryTier::Auto ? " for this run (node stays Auto)" : " for this node");
       if (nodeTier != MemoryTier::Auto) memory_->setValue(int(switchTo));
+      autoChose_ = false;  // the user chose it
       setPrecisionIfChanged(1);
       refreshSetupUi();
       tier = switchTo;
@@ -2046,6 +2061,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::BooleanParam* showMarker_;
   OFX::ChoiceParam* precision_;
   OFX::BooleanParam* unload_;
+  bool autoChose_ = false;  // this Process runs a slower tier that Memory Auto chose (the dialogs say so)
   OFX::DoubleParam* headroom_;
   OFX::BooleanParam* accept_;
   OFX::StringParam* tokenCaption_;

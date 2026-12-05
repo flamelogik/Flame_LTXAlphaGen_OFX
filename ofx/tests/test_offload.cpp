@@ -215,6 +215,36 @@ int main() {
     check(c.size == 0 && c.fits && !c.unload, "no GPU numbers: Full, unchanged");
   }
 
+  // Host-RAM verdict (ofx/MEMORY.md): above free = refused (no question); above the total too = ShortTotal.
+  {
+    check(ramVerdict(40.0, 50.0, 64.0, true) == RamVerdict::Fits, "need below free: fits");
+    check(ramVerdict(40.0, 40.0, 64.0, true) == RamVerdict::Fits, "need exactly free: fits");
+    check(ramVerdict(40.0, 30.0, 64.0, true) == RamVerdict::ShortNow, "between free and total: refused (now)");
+    check(ramVerdict(40.0, 30.0, 32.0, true) == RamVerdict::ShortTotal, "above the total: refused (total)");
+    check(ramVerdict(40.0, 0.0, 0.0, false) == RamVerdict::Fits, "no RAM numbers: fits");
+    check(ramVerdict(32.0, 10.0, 32.0, true) == RamVerdict::ShortNow, "exactly the total: short now, not total");
+    // Simulated machines (the rest of the system uses 14 GB of the real 124): HD x 33, Low Memory.
+    HostRam real;
+    real.ok = true, real.totalGB = 124.0, real.availableGB = 110.0;
+    auto name = [](RamVerdict v) {
+      return v == RamVerdict::ShortTotal ? "short total" : v == RamVerdict::ShortNow ? "short now" : "fits";
+    };
+    for (double sim : {24.0, 32.0, 48.0, 64.0}) {
+      const HostRam r = simulateRam(real, sim);
+      const RamNeed ram = estimateHostRam(Offload::Ram, 33, 1920, 1080, r.totalGB);
+      const RamNeed disk = estimateHostRam(Offload::Disk, 33, 1920, 1080, r.totalGB);
+      const RamVerdict vr = ramVerdict(ram.gb, r.availableGB, r.totalGB, r.ok);
+      const RamVerdict vd = ramVerdict(disk.gb, r.availableGB, r.totalGB, r.ok);
+      std::printf("     sim %.0f GB: RAM need %.1f (%s), Disk need %.1f (%s), free %.1f\n", sim, ram.gb, name(vr),
+                  disk.gb, name(vd), r.availableGB);
+      if (sim <= 32.0) check(vr == RamVerdict::ShortTotal, "24/32 GB machine: RAM offload refused (total)");
+      if (sim == 48.0) check(vr == RamVerdict::ShortNow, "48 GB machine, 34 free: RAM offload refused (now)");
+      if (sim == 64.0) check(vr == RamVerdict::Fits, "64 GB machine, 50 free: RAM offload fits");
+      if (sim == 24.0) check(vd == RamVerdict::ShortNow, "24 GB machine: Disk refused (12.6 > 10 free, < total)");
+      if (sim == 32.0) check(vd == RamVerdict::Fits, "32 GB machine: Disk fits (18 free)");
+    }
+  }
+
   std::printf(failures ? "%d failure(s)\n" : "test_offload: all checks passed\n", failures);
   return failures ? 1 : 0;
 }

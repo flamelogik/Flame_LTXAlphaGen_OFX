@@ -82,20 +82,21 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   (one build, 43.6 / 38.1 s, RssAnon peak 37.3 GB), but read 0 GB from disk: the file was cached outside it.
 - **Auto** (`pickAutoTier`): Fast, Balanced, Low Memory in that order; the first whose GPU estimate fits at the
   chunk size Chunk Size would take (Auto chunking: the longest that fits) and whose host-RAM need fits.
-  Nothing fits on the GPU: Low Memory, and the preflight's Yes/No warning appears (never silent). Logged per
+  Nothing fits on the GPU: Low Memory, and the preflight warns or refuses (never silent). Logged per
   tier (`memory auto: ... GPU fits / does not fit, host RAM ...`) and `memory auto -> <label>`. A bf16 node is
   not switched silently (34): Auto runs it as Fast and the preflight offers the tier (Yes: Precision fp8, the
   node stays Auto). Precision is in the cache key, so every run with offload sets the node's Precision to fp8.
 - **Explicit tiers:** Balanced / Low Memory set Precision to fp8 and disable it (`precisionIndex()` fp8). Fast
   that doesn't fit: the **offer** (Balanced, else Low Memory, whose GPU and host needs fit); Yes sets the node
-  to that tier; No → the usual "Process anyway?". macOS: the param is disabled and every tier runs as Fast
+  to that tier; No cancels (user, 2026-12-05; it used to go on to "Process anyway?"). macOS: the param is disabled and every tier runs as Fast
   (offload is CUDA only); Auto there = Fast.
 - **Disk** (upstream DISK: the bf16 file read every step; cold ~40 min per chunk, worker/CLAUDE.md) is never a
   choice. Low Memory uses it only when the RAM need does not fit **and** Disk is allowed, after a Yes/No that
   gives the time. **Flag:** `$LTXAG_OFFLOAD_DISK` (`1` on, anything else off) wins, else the user-config key
   `offload_disk=1`, else on in dev builds only (`diskOffloadAllowed`; read at each Process, so a change needs
   no Flame restart; `=0` turns it off in a dev build, which the system test uses). Flag off: Low runs RAM and
-  the host-RAM question asks (the user can only say No or risk it). Not in README (a hail mary).
+  the host-RAM check refuses (below). README "Running with little memory" documents it as a last resort
+  (user, 2026-12-05; this reverses the earlier "not in README").
 - **Saved setups:** the old `offload` param stays defined and hidden; RAM or Disk (1/2) load as Balanced once
   (Disk with a WARN), the old param reset. Save Default writes `memory=<key>`; new nodes take it (21).
 - **Per-run overrides** (user, 2026-12-05: stale preferences). A saved or per-node preference stays while the
@@ -121,11 +122,15 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   pytest `test_offload.py` (restart on `rebuild_transformer`, the decode-plan fallback, `release_for_chunk`, the retry without the
   wrapper, job.py's `rebuild_transformer`); system test
   `memory_tiers` (fast tier: Auto picks Fast on 200 GB, Balanced on 16 GB, Low Memory on 10 GB; the bf16
-  offer; Fast → Balanced offer; host-RAM question; Low with the flag off (RAM) and on (Disk, the time
-  warning); Save Default; old Offload values; a saved Unload off on a 28 GB card where Fast fits only unloaded,
+  offer; Fast → Balanced offer, No cancels after one question; host-RAM refusal at 16 and 28 GB (total) and
+  44 GB (free now: close other applications), no question; Low with the flag on (Disk, 32 GB: the time warning);
+  Auto on 12 GB / 24 GB RAM: the refusal with the Auto line, the README pointer and the simulation line, footer,
+  nothing staged; the dialog texts (headline, Yes/No line, simulation line last); Save Default; old Offload values; a saved Unload off on a 28 GB card where Fast fits only unloaded,
   explicit Fast and Auto: the log line, the plan and manifest `unload=True`, the node and config unchanged;
   macOS: disabled, runs as Fast). ctest `offload` also covers `effectiveUnload` / `chooseChunk` (a 32 GB
-  simulated card, a 96 GB card with Flame holding 40 GB, an idle resident worker, offload).
+  simulated card, a 96 GB card with Flame holding 40 GB, an idle resident worker, offload) and `ramVerdict`
+  (refused above free, ShortTotal above the total; simulated 24/32/48/64 GB machines). pytest
+  `test_oslayer.py`: `prefer_oom_kill` (file, error, macOS, the real /proc in a child).
 - UNVERIFIED: the Flame UI (GPU Memory column, disabled Precision, dialog texts), a real 8/12/16 GB card (only torch
   caps on a 96 GB card: the CUDA context, the display and PCIe speed of a small card are not simulated).
 
@@ -150,8 +155,40 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   each step, so fewer chunks is faster).
 - **Host RAM check** (`offload.*`, offload on only): pinned (RAM 34.5 GB while loading / 27 GB after; Disk 3.5) +
   worker + staged frames and results (8 B per pixel·frame) + max(4 GB, 10 % of RAM) for Flame vs `MemAvailable`
-  + a resident worker's `rss_gb`. Over → Yes/No (pinned memory can't be swapped), No cancels. Auto and the offer
-  only take a tier whose host need fits.
+  + a resident worker's `rss_gb`. Auto and the offer only take a tier whose host need fits. **Refusal only**
+  (user, 2026-12-05; no Yes/No: pinned memory can't be swapped, so "process anyway" would starve Flame):
+  `ramVerdict` need > available = refused (a popup, a footer, no job, nothing staged; the Disk path against
+  its own need); ShortTotal (need > the machine's total, a simulated total counts) says the computer is too
+  small, ShortNow says close other applications. HD × 33 Low needs ~43.6 GB: refused on 32 GB (total) and on
+  48 GB with 34 free (now). **Estimate vs measured** (worker side = pinned + worker term, without staging
+  and the Flame reserve): 720p × 33 37.4 GB vs RssAnon 36 while loading (worker/MEMORY.md): 1.4 GB (4 %)
+  high; HD × 33 39.1 vs ≥ 33.4 anon when the 32 GB cgroup killed it mid-load (a lower bound only); HD × 145
+  49.5 vs 42 measured max: 7.5 GB (18 %) high, from the worker term (0.045 GB per Mpx·frame, sized from
+  GPU-only runs). Not changed: the error is on the safe side and grows only for long HD chunks.
+- **Dialogs** (user, 2026-12-05; all preflight dialogs): plain words, only numbers a user knows (need, free,
+  total); the parts (pinned, worker, staging, kept for Flame) go to the log only. A headline ("Not enough
+  memory for <tier> mode", tier without its GB range); "Memory is set to Auto; the faster modes need more GPU
+  memory than is free." only when Auto chose a slower tier; one or two sentences; what Yes and No do ("Yes =
+  process anyway. No = cancel." / "Yes = switch to <tier> (fp8) and process. No = cancel."); "(Simulation on:
+  GPU x GB, RAM y GB)" last, only with the simulation on. The refusal has no Yes/No and ends with "If you must
+  run it on this computer, see "Running with little memory" in the README."
+- **Worker OOM priority:** the worker writes 1000 to `/proc/self/oom_score_adj` at start (`oslayer.prefer_oom_kill`,
+  Linux; one INFO line; macOS untouched). Raising needs no privilege: checked as a normal user on the test box
+  (`echo 1000 > /proc/self/oom_score_adj` then read back 1000, kernel 5.14, Rocky 9; pytest does the same).
+- **Little host RAM, measured** (2026-12-05, `tools/ram_cgroup_test.py`: a real job.py + resident worker, HD × 33,
+  Low, RAM offload, in a user systemd scope `MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=continue`; systemd 252 sets
+  `memory.oom.group=1` only for `OOMPolicy=kill` (`man systemd.scope`), read back as 0; kills from `journalctl -k`,
+  all `CONSTRAINT_MEMCG`, inside the scope). No thrashing, no pin failure: the kernel OOM-kills the worker while it
+  pins the weights, within seconds; job.py reports "failed: the worker process (pid N) ended unexpectedly (signal
+  9); see run/worker.out". (a) The worker alone, 32 GB (best case: a 32 GB machine without Flame): killed after
+  9 s, anon 33.4 GB. 18 GB (32 minus the ~14 GB Flame and the OS used on the test box): killed after 7 s, anon
+  18.8 GB. (b) One 32 GB scope with a ballast that touches its memory (a stand-in for Flame, adj 0) and the worker:
+  13 GB ballast: the worker is killed (19.8 GB anon) with adj 1000 **and** with adj reset to 0 (it is the larger
+  one either way), the ballast lives. 18 GB ballast: adj 1000 → the worker is killed at 14.6 GB, the ballast
+  lives; adj 0 → **the ballast is killed first** (18.9 GB), then the worker anyway 2 s later. So the 1000 decides
+  who goes when "Flame" is the larger process. **Not tested: a system-wide OOM** (no cgroup): it would put Flame,
+  the user's other processes and the shared test box at risk; the kernel's global OOM killer uses the same
+  badness score (RSS + adj), so the worker should go first there too, UNVERIFIED.
 
 ## Simulation (82, diagnostic)
 
