@@ -22,7 +22,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <dirent.h>  // TEMP-DIAG
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -1452,20 +1451,6 @@ class AlphaGenEffect : public OFX::ImageEffect {
     } release;
     if (anyJobActive(cacheRoot(), getpid())) {
       LOGW("process: refused, a job is already active");
-      std::string dbg;  // TEMP-DIAG
-      if (DIR* dd = opendir((cacheRoot() + "/pending").c_str())) {
-        while (const dirent* de = readdir(dd)) {
-          if (de->d_name[0] == '.') continue;
-          std::ifstream pf(cacheRoot() + "/pending/" + de->d_name);
-          int pp = 0; pf >> pp;
-          std::ifstream sf("/proc/" + std::to_string(pp) + "/stat");
-          std::string sl; std::getline(sf, sl);
-          dbg += std::string(" [") + de->d_name + " pid=" + std::to_string(pp) + " self=" + std::to_string(getpid()) + " " + sl.substr(0, 60) + "]";
-        }
-        closedir(dd);
-      }
-      return error("A job is already running (see its progress window). Wait until it has finished "
-                   "or press Cancel there, then press Process again." + dbg);
       return error("A job is already running (see its progress window). Wait until it has finished "
                    "or press Cancel there, then press Process again.");
     }
