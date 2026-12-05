@@ -1460,6 +1460,29 @@ class AlphaGenEffect : public OFX::ImageEffect {
           int pp = 0; pf >> pp;
           std::ifstream sf("/proc/" + std::to_string(pp) + "/stat");
           std::string sl; std::getline(sf, sl);
+          if (dbg.size() < 100) {
+            std::ifstream cf("/proc/" + std::to_string(pp) + "/cmdline");
+            std::string cl((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+            for (auto& ch : cl) if (ch == 0) ch = ' ';
+            dbg += " CMD{" + cl.substr(0, 300) + "}";
+            if (DIR* pd = opendir("/proc")) {
+              while (const dirent* pe = readdir(pd)) {
+                if (pe->d_name[0] < '0' || pe->d_name[0] > '9') continue;
+                std::ifstream xs(std::string("/proc/") + pe->d_name + "/stat");
+                std::string xl; std::getline(xs, xl);
+                const size_t rp = xl.rfind(')');
+                if (rp == std::string::npos) continue;
+                int ppid = 0; char stt = 0; std::sscanf(xl.c_str() + rp + 2, "%c %d", &stt, &ppid);
+                if (ppid == pp) {
+                  std::ifstream yf(std::string("/proc/") + pe->d_name + "/cmdline");
+                  std::string yl((std::istreambuf_iterator<char>(yf)), std::istreambuf_iterator<char>());
+                  for (auto& ch : yl) if (ch == 0) ch = ' ';
+                  dbg += std::string(" CHILD ") + pe->d_name + " " + stt + " {" + yl.substr(0, 200) + "}";
+                }
+              }
+              closedir(pd);
+            }
+          }
           dbg += std::string(" [") + de->d_name + " pid=" + std::to_string(pp) + " self=" + std::to_string(getpid()) + " " + sl.substr(0, 60) + "]";
         }
         closedir(dd);
