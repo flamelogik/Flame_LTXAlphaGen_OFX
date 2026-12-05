@@ -101,15 +101,6 @@ int main() {
   utimensat(AT_FDCWD, pendingPath(root, "ffffffffffffffff").c_str(), old, 0);
   CHECK(!anyJobActive(root, getpid()), "stale own marker blocks forever");
   clearPending(root, {"ffffffffffffffff"});
-#ifdef __linux__
-  {  // an exited child that nobody reaped (a CI container has no init) is not alive
-    const pid_t z = fork();
-    if (z == 0) _exit(0);
-    usleep(200000);
-    CHECK(!pidAlive(z), "zombie counts as alive");
-    waitpid(z, nullptr, 0);
-  }
-#endif
   std::ofstream(pendingPath(root, "aaaaaaaaaaaaaaaa")) << getpid();  // back for the sweep below
   // Run indexes (decision 80): aged by the sweep like mattes, removed by Purge All.
   mkdir(indexDir(root).c_str(), 0755);

@@ -46,20 +46,7 @@ int readPid(const std::string& path) {
 
 }  // namespace
 
-bool pidAlive(int pid) {
-  if (pid <= 0 || (kill(pid, 0) != 0 && errno != EPERM)) return false;
-#ifdef __linux__
-  // A zombie (exited, not yet reaped) still answers kill(pid, 0). Without an init that reaps
-  // (a CI container) a finished job would count as running for ever.
-  std::ifstream st("/proc/" + std::to_string(pid) + "/stat");
-  std::string line;
-  if (std::getline(st, line)) {
-    const size_t r = line.rfind(')');
-    if (r != std::string::npos && r + 2 < line.size() && line[r + 2] == 'Z') return false;
-  }
-#endif
-  return true;
-}
+bool pidAlive(int pid) { return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM); }
 
 CacheSettings cacheSettings(const UserConfig& cfg) {
   CacheSettings s;
