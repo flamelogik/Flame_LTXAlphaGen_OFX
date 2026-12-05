@@ -9,7 +9,9 @@ code** (decision 69):
 | File | Covers |
 |---|---|
 | `ofx/CLAUDE.md` | the C++ plugin: params and UI, gate, render, markers, cache, ROI, chunking, preflight and the memory model, Flame host behaviour, the C++ platform layer (Linux, macOS) |
+| `ofx/MEMORY.md` | GPU memory: preflight and the Yes/No warning (56), VRAM estimates and measurements, the Memory tiers, offload and the Disk flag (82), the memory simulation |
 | `worker/CLAUDE.md` | job.py and the workers: manifest, line protocol, resident server, colour, merge, the MPS worker (macOS), the Python OS layer |
+| `worker/MEMORY.md` | the worker side of the Memory tiers: `--offload`, the streaming wrapper, per-chunk rebuild, native decode plan, measurements |
 | `helper/CLAUDE.md` | Setup: runtime install, models, licence, lockfile, macOS Setup |
 | `flame_hook/CLAUDE.md` | the Flame Python hook (auto-refresh) and Flame's Python API |
 | `systest/README.md` | the system test (decision 67) |
@@ -114,13 +116,17 @@ only, BSD, `VENDORED.txt`). Plugin id `com.janklier.ltx.alphagen`, version from 
   user's HF token into the user's own cloud storage. OPEN: cold start, live availability, the
   serverless progress path; a paid spike on a RunPod account first.
 
-**In `ofx/CLAUDE.md`:** 11/19 Unload GPU param · 12/32 VRAM reserve · 18/21 three-level defaults ·
-26/72 resolution limit (6K refused) · 30/61 chunks and Chunk Size · 34 no silent downgrade · 36 disk cache ·
+- **82. PROPOSED (user, 2026-12-05): Memory tiers.** Memory dropdown Auto (default) / Fast (32 GB+) GPU-only / Balanced (16-32 GB) RAM offload fp8 / Low Memory (8-16 GB) RAM offload fp8, transformer rebuilt per chunk. Auto picks from the estimates, host RAM and the clip; never silent for bf16 or Disk. Disk only as Low Memory's fallback when RAM is short and `offload_disk=1` / `LTXAG_OFFLOAD_DISK=1` (on in dev builds); never in the dropdown. The worker plans DiffVAE decode tiles for the native size only when upstream's 2x plan finds none (mattes that worked stay bit-identical). Debug simulation of a small GPU/RAM: `sim_vram_gb` / `sim_ram_gb`. CUDA only. Detail: `ofx/MEMORY.md`, `worker/MEMORY.md`.
+
+**In `ofx/CLAUDE.md`:** 11/19 Unload GPU param · 18/21 three-level defaults ·
+26/72 resolution limit (6K refused) · 30/61 chunks and Chunk Size · 36 disk cache ·
 37/52 layout · 38 licence + model gate · 41 caption labels · 44 markers · 46 paths logged as-is ·
-48 RGBA output · 56 memory warning and record · 58 matte overlay · 59 SETUP REQUIRED on both
+48 RGBA output · 58 matte overlay · 59 SETUP REQUIRED on both
 outputs · 62 Merge (Smooth in C++) · 63 ROI = source alpha · 64/65 C++ platform layer and macOS
 memory · 68 effective precision (fp16) · 71 processed record: pass-through or failed render ·
 74 Frame Hold param, held chunks · 75 Auto hold (motion while staging, per-chunk plan) · 78 one Process at a time · 79 preparing window · 80 per-run matte index.
+
+**In `ofx/MEMORY.md`:** 12/32 VRAM reserve · 34 no silent downgrade · 56 preflight, memory warning and record · 82 Memory tiers, offload, Disk flag, simulation.
 
 **In `worker/CLAUDE.md`:** 8/23/27/28/54 input colour (OCIO in the worker) · 9 prompt cache ·
 24 padding · 33 idle timeout · 55 resident transformer only with Unload off · 56 VRAM record
