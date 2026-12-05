@@ -27,7 +27,9 @@ jobs:
     name: linux (Rocky 9)
     runs-on: ubuntu-24.04
     # Rocky 9 = glibc 2.34 and GCC 11, what Flame loads (CLAUDE.md "Building").
-    container: rockylinux/rockylinux:9
+    container:
+      image: rockylinux/rockylinux:9
+      options: --shm-size=2g  # the fast tier stages HD clips in /dev/shm (Docker's default is 64 MB)
     steps:
       - name: Check the inputs
         shell: bash
