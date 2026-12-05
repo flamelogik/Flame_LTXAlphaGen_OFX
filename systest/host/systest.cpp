@@ -1026,7 +1026,11 @@ void testPrepWindow(Ctx& c) {
     asked |= in->messages[i].type == kOfxMessageQuestion;
     errors |= in->messages[i].type == kOfxMessageError;
   }
-  if (!asked) throw Skip("no GPU memory information on this machine: no question to cancel during");
+  if (!asked) {
+    // Without GPU memory information Process launched a real job: let it finish before the next test.
+    for (double w = now(); now() - w < 60 && !listDir(cacheRoot(*in) + "/pending").empty();) sleepMs(100);
+    throw Skip("no GPU memory information on this machine: no question to cancel during");
+  }
   CHECK(contains(shown, "# Memory warning: answer the question in Flame"), "the window named the question: " + shown);
   CHECK(cancelSeen, "the window reported Cancel");
   sleepMs(1000);  // a job, had one been launched, writes its status file at once
