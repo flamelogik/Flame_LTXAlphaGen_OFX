@@ -40,11 +40,14 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 
 ## UI and outputs
 
-- **37/52.** Layout follows Flame's rules (below). Tab 1: Alpha Gen, Performance, Chunking, ROI,
-  Cache, Motion (6 columns; Motion took over the spacer column and holds Frame Hold + the
-  Version label "0.2.0 (git hash)", so a Flame test shows which build is loaded), so Licence,
-  Models, Support overflow to tab 2, which Flame names "Setup" after the 2nd OFX page. Layout
-  in Flame UNVERIFIED since 74.
+- **37/52.** Layout follows Flame's rules (below). Tab 1, exactly 6 columns (user, 2026-12-05):
+  Alpha Gen (Input Colour, Process, Status, Show Marker: 5 rows) | GPU Memory (Memory, Precision,
+  Unload GPU: 5; Memory defined first) | Chunking (Chunk Size, Merge: 4) | Motion (Frame Hold: 2) |
+  ROI (Alpha) (4) | Cache (5). So the Setup page's groups overflow to tab 2, which Flame names
+  "Setup" after the 2nd OFX page: Advanced (VRAM Reserve, Save Default, the Version label
+  "x.y.z (git hash)", so a Flame test shows which build is loaded: 3 rows) | Licence | Models |
+  Support. Group ids `grpGpu` and `grpAdvanced` are new (`grpPerf` is gone, `grpMotion` kept);
+  param names unchanged. Layout in Flame UNVERIFIED since this change.
 - **41.** Plain string fields get a caption label above them ("Token used HH:MM, not stored").
 - **44.** Frames without a matte show a faint "no media"-style marker in the matte output: stripes
   at 0.08, caption at 0.30 (PROCESSING / NOT CONNECTED / NOT SUPPORTED; "Show Marker" off gives

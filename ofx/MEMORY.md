@@ -56,7 +56,8 @@ Code: `src/vram_estimate.*` (estimates), `src/offload.*` (tiers, host RAM, Disk 
 ## Memory tiers (decision 82, PROPOSED, built 2026-12-05, branch `feature/offload`)
 
 Replaces the unreleased Offload Off / RAM / Disk dropdown (user, 2026-12-05). Param `memoryTier`
-(index stored, default Auto, release builds too) in the 6th column "Motion, Memory" (2 + 2 + 1 rows):
+(index stored, default Auto, release builds too), first in the "GPU Memory" column (Memory, Precision,
+Unload GPU; `ofx/CLAUDE.md` 37/52):
 
 | Label (UI) | Key | Runs | Why these numbers |
 |---|---|---|---|
@@ -105,7 +106,7 @@ Replaces the unreleased Offload Off / RAM / Disk dropdown (user, 2026-12-05). Pa
   `memory_tiers` (fast tier: Auto picks Fast on 200 GB, Balanced on 16 GB, Low Memory on 10 GB; the bf16
   offer; Fast → Balanced offer; host-RAM question; Low with the flag off (RAM) and on (Disk, the time
   warning); Save Default; old Offload values; macOS: disabled, runs as Fast).
-- UNVERIFIED: the Flame UI (6th column, disabled Precision, dialog texts), a real 8/12/16 GB card (only torch
+- UNVERIFIED: the Flame UI (GPU Memory column, disabled Precision, dialog texts), a real 8/12/16 GB card (only torch
   caps on a 96 GB card: the CUDA context, the display and PCIe speed of a small card are not simulated).
 
 ## Estimates with offload (82)

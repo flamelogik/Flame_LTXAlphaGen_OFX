@@ -69,7 +69,7 @@ Resource Manager and purge unused VRAM so the plugin can use it.
 10. If you process multiple media, uncheck 'Unload GPU' and the model will be kept in
 memory reducing runtime considerably. The kept model holds about 22 GB of VRAM (fp8) all the
 time, also while the next chunk runs: on a card with 48 GB or less, leave Unload GPU on.
-11. If your GPU has low VRAM, leave 'Memory' on Auto (see [Memory](#memory)), and use a smaller
+11. If your GPU has low VRAM, leave 'Memory' on Auto (see [Memory](#gpu-memory)), and use a smaller
 chunk size if it still doesn't fit. A smaller chunk size reduces the needed VRAM size. 
 Be aware the model could change the 'dominant object' in different chunks, and that 
 there will be seams. Make an informed choice.
@@ -117,7 +117,7 @@ following the guidelines at https://github.com/flamelogik
   loaded between jobs (Unload GPU off) needs more: about 57 GB for HD at 145 frames in fp8.
   6K is not supported: scale the clip down before the node and the matte up after it, or use a
   region of interest (the source alpha) so the processed area fits. On a 48 GB card use fp8.
-  Cards with 8 to 32 GB work too: the [Memory](#memory) setting keeps the model's weights in the
+  Cards with 8 to 32 GB work too: the [Memory](#gpu-memory) setting keeps the model's weights in the
   computer's RAM (about 40 GB of free RAM needed) and streams them to the GPU, at a small speed cost.
 - About **80 GB of disk** in the Model Folder (73 GB of model files plus the ~7 GB LTX runtime),
   plus space for the matte cache (about 4 MB per HD frame).
@@ -327,10 +327,10 @@ not affected.
 
 ## Controls
 
-The node has two tabs: the first holds **Alpha Gen**, **Performance**, **Chunking**, **ROI** and
-**Cache**; the
-**Setup** tab holds **Licence**, **Models** and **Support**. Settings marked *per user* are
-shared by all your nodes and projects; the others are saved with each node.
+The node has two tabs: the first holds **Alpha Gen**, **GPU Memory**, **Chunking**, **Motion**,
+**ROI** and **Cache**; the **Setup** tab holds **Advanced**, **Licence**, **Models** and **Support**.
+Settings marked *per user* are shared by all your nodes and projects; the others are saved with
+each node.
 
 ### Alpha Gen
 
@@ -356,7 +356,26 @@ shared by all your nodes and projects; the others are saved with each node.
   not affected. The image output shows the plain source on such frames, except
   `SETUP REQUIRED`, which shows on the image output as well.
 
-### Performance
+### GPU Memory
+
+**Memory** decides how the model uses GPU memory, for cards from 8 GB up (NVIDIA only; on a Mac
+the model always runs on the GPU and the setting is disabled):
+
+| Setting | What it does | Suits |
+|---|---|---|
+| `Auto` (default) | picks one of the three below at each Process, from the free GPU memory, the computer's free RAM and the clip size; the log says which one and why | any card |
+| `Fast (32 GB+)` | the whole model on the GPU, in your Precision | 32 GB and more |
+| `Balanced (16-32 GB)` | fp8; the model's weights stay in the computer's RAM (about 27 GB, 34 GB while loading) and stream to the GPU for each step; room for long chunks; each step is up to about 4% slower | 16 to 32 GB |
+| `Low Memory (8-16 GB)` | as Balanced, but the GPU keeps only what the current step needs; short chunks; decoding the matte is slower | 8 to 16 GB |
+
+Balanced and Low Memory always run in fp8 (Precision shows fp8 and can't be changed). The mattes
+are the same as with Fast in fp8 for the same chunks (small differences can come from the
+decoder working in smaller pieces when memory is tight). Auto only uses Fast when the clip fits;
+on a bf16 node it asks before switching to fp8. Before each job the plugin checks the computer's
+RAM too: the weights are locked in memory and can't be swapped out, so it asks first if there may
+not be enough left for Flame. As a guide (HD, fp8): Fast needs about 26 GB for 33 frames per chunk
+and 42 GB for 145; Balanced about 14 and 25 GB for 33 and 73 frames; Low Memory ran 33 frames in
+an 8 GB test limit and 73 frames in 16 GB.
 
 - **Precision**: `bf16` (reference quality) or `fp8` (about 17 GB less GPU memory, same speed).
   Each precision has its own cached mattes. The built-in default is bf16 if an HD 145-frame
@@ -369,11 +388,6 @@ shared by all your nodes and projects; the others are saved with each node.
   minutes without jobs, and when Flame quits. With several Alpha Gen nodes, turn Unload GPU off on
   all but the last node you process. If HD chunks fail on a 48 GB card, turn Unload GPU on (or set
   Memory to Balanced).
-- **VRAM Reserve**: GPU memory (GB) kept free for Flame while processing. The default is 5% of
-  the VRAM that was free when the plugin loaded.
-- **Save Default** (*per user*): makes this node's Precision, Unload GPU, VRAM Reserve and Memory the
-  defaults for every new node. Order of precedence: built-in default, then your saved default,
-  then the node's own setting.
 
 ### Chunking
 
@@ -404,28 +418,6 @@ shared by all your nodes and projects; the others are saved with each node.
   motion inside it, so a rough garbage matte around the subject is enough. Changing the setting
   needs a new Process; the mattes of each setting are cached separately. `Off` (default) is
   right for most shots.
-- **Version**: the plugin's version and build, shown for support.
-
-### Memory
-
-**Memory** decides how the model uses GPU memory, for cards from 8 GB up (NVIDIA only; on a Mac
-the model always runs on the GPU and the setting is disabled):
-
-| Setting | What it does | Suits |
-|---|---|---|
-| `Auto` (default) | picks one of the three below at each Process, from the free GPU memory, the computer's free RAM and the clip size; the log says which one and why | any card |
-| `Fast (32 GB+)` | the whole model on the GPU, in your Precision | 32 GB and more |
-| `Balanced (16-32 GB)` | fp8; the model's weights stay in the computer's RAM (about 27 GB, 34 GB while loading) and stream to the GPU for each step; room for long chunks; each step is up to about 4% slower | 16 to 32 GB |
-| `Low Memory (8-16 GB)` | as Balanced, but the GPU keeps only what the current step needs; short chunks; decoding the matte is slower | 8 to 16 GB |
-
-Balanced and Low Memory always run in fp8 (Precision shows fp8 and can't be changed). The mattes
-are the same as with Fast in fp8 for the same chunks (small differences can come from the
-decoder working in smaller pieces when memory is tight). Auto only uses Fast when the clip fits;
-on a bf16 node it asks before switching to fp8. Before each job the plugin checks the computer's
-RAM too: the weights are locked in memory and can't be swapped out, so it asks first if there may
-not be enough left for Flame. As a guide (HD, fp8): Fast needs about 26 GB for 33 frames per chunk
-and 42 GB for 145; Balanced about 14 and 25 GB for 33 and 73 frames; Low Memory ran 33 frames in
-an 8 GB test limit and 73 frames in 16 GB.
 
 ### ROI (Alpha)
 
@@ -459,6 +451,15 @@ separately from those without.
 - **Purge All**: delete every cached matte of every node and project.
 - Old mattes are also swept automatically when Flame starts: unused for 30 days, or least
   recently used first when the cache passes 50 GB.
+
+### Advanced (Setup tab)
+
+- **VRAM Reserve**: GPU memory (GB) kept free for Flame while processing. The default is 5% of
+  the VRAM that was free when the plugin loaded.
+- **Save Default** (*per user*): makes this node's Precision, Unload GPU, VRAM Reserve and Memory the
+  defaults for every new node. Order of precedence: built-in default, then your saved default,
+  then the node's own setting.
+- **Version**: the plugin's version and build, shown for support.
 
 ### Licence (Setup tab)
 

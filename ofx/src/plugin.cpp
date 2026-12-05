@@ -107,15 +107,16 @@ const char* const kFrameHoldNames[] = {"Off", "Auto", "2x", "4x", "8x"};
 const int kFrameHolds[] = {1, 0, 2, 4, 8};
 constexpr int kAutoMaxHold = 4;
 
-// Params. Column (group) in brackets; see CLAUDE.md "Revised layout".
+// Params. Column (group) in brackets; see ofx/CLAUDE.md 37/52.
 // [Alpha Gen]
 constexpr const char* kPColourMode = "inputColour";
 constexpr const char* kPProcess = "process";
 constexpr const char* kPStatus = "status";
 constexpr const char* kPShowMarker = "showMarker";
-// [Performance]
+// [GPU Memory] (with kPMemory below)
 constexpr const char* kPPrecision = "precision";
 constexpr const char* kPUnload = "unloadAfterRun";
+// [Advanced] (Setup tab, with the version label)
 constexpr const char* kPHeadroom = "headroomGB";
 constexpr const char* kPSaveDefault = "saveAsDefault";
 // [Licence] — per user: not saved in setups, mirrored to the user config.
@@ -133,8 +134,9 @@ constexpr const char* kPCollectLogs = "collectLogs";
 // [Chunking]
 constexpr const char* kPChunkSize = "chunkSize";
 constexpr const char* kPMerge = "mergeMode";
-// [Motion, Memory]
+// [Motion]
 constexpr const char* kPFrameHold = "frameHold";
+// [GPU Memory]
 constexpr const char* kPMemory = "memoryTier";  // decision 82: Auto / Fast / Balanced / Low Memory (offload.h)
 // [ROI]
 constexpr const char* kPRoiMargin = "roiMargin";
@@ -2217,27 +2219,34 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     marker->setDefault(true);
     place(*marker, gMain);
 
-    // --- Performance (5 rows) ---
-    auto* gPerf = group("grpPerf", "Performance", main);
+    // --- GPU Memory (5 rows: 2 + 2 + 1; decision 82) ---
+    // Memory before Precision: Balanced / Low Memory fix Precision at fp8.
+    auto* gGpu = group("grpGpu", "GPU Memory", main);
+    // Decision 82 (ofx/MEMORY.md): index stored; default Auto. Labels name the GPU each tier suits.
+    auto* mem = labelled(desc.defineChoiceParam(kPMemory), "Memory",
+                         kMps ? "Memory tiers are for NVIDIA GPUs; on this Mac the model always runs on the GPU."
+                              : "How the model uses GPU memory. Auto: picks Fast, Balanced or Low Memory "
+                                "at Process from the free GPU memory, this computer's RAM and the clip "
+                                "size (the log says which and why). Fast: the whole model on the GPU, "
+                                "your Precision. Balanced: fp8, the model's weights stay in this "
+                                "computer's RAM (about 27 GB, 34 GB while loading) and stream to the GPU; "
+                                "large chunks, nearly as fast. Low Memory: as Balanced, for 8-16 GB cards: "
+                                "short chunks, and the weights leave the GPU while a chunk is decoded "
+                                "if the decode needs the room. Balanced and Low Memory set Precision to fp8.");
+    for (const char* o : kMemoryTierNames) mem->appendOption(o);
+    mem->setDefault(int(MemoryTier::Auto));
+    mem->setEvaluateOnChange(false);
+    place(*mem, gGpu);
     auto* prec = labelled(desc.defineChoiceParam(kPPrecision), "Precision",
                           "bf16: reference quality. fp8: about half the GPU memory.");
     for (const char* p : kPrecisions) prec->appendOption(p);
     prec->setDefault(d.precision);
-    place(*prec, gPerf);
+    place(*prec, gGpu);
     auto* unload = labelled(desc.defineBooleanParam(kPUnload), "Unload GPU",
                             "Return all GPU memory to Flame when this node's processing ends. Turn "
                             "off on all but the last Alpha Gen node to reuse the loaded model.");
     unload->setDefault(d.unload);
-    place(*unload, gPerf);
-    auto* head = labelled(desc.defineDoubleParam(kPHeadroom), "VRAM Reserve",
-                          "GPU memory (GB) kept free for Flame while processing.");
-    head->setRange(0.0, 256.0);
-    head->setDisplayRange(0.0, 32.0);
-    head->setDefault(d.headroomGB);
-    place(*head, gPerf);
-    place(*button(kPSaveDefault, "Save Default",
-                  "Use this column's values and the Memory setting for every new LTX Alpha Gen node."),
-          gPerf);
+    place(*unload, gGpu);
 
     // --- Chunking (4 rows; decisions 61, 62) ---
     auto* gChunk = group("grpChunk", "Chunking", main);
@@ -2257,6 +2266,20 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     merge->setDefault(0);
     merge->setEvaluateOnChange(false);
     place(*merge, gChunk);
+
+    // --- Motion (2 rows; decisions 52, 74): the 6th column of tab 1 (Alpha Gen, GPU Memory,
+    // Chunking, Motion, ROI, Cache), so the Setup page's groups overflow to tab 2, which Flame
+    // names after the next page ("Setup").
+    auto* gMotion = group("grpMotion", "Motion", main);
+    auto* hold = labelled(desc.defineChoiceParam(kPFrameHold), "Frame Hold",
+                          "For fast motion. The model packs 8 frames into one step, so motion "
+                          "within 8 frames can blur the matte. 2x/4x/8x repeat each frame so a "
+                          "step holds 4/2/1 source frames; processing takes about 2/4/8 times as long. "
+                          "Auto measures the motion (inside the ROI alpha, if any) and holds only "
+                          "the chunks that need it.");
+    for (const char* c : kFrameHoldNames) hold->appendOption(c);
+    hold->setDefault(0);
+    place(*hold, gMotion);
 
     // --- ROI (4 rows; decision 63): the matte is the picture's own alpha ---
     auto* gRoi = group("grpRoi", "ROI (Alpha)", main);
@@ -2294,37 +2317,20 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     place(*button(kPPurgeAll, "Purge All", "Delete every cached matte of every node and project."),
           gCache);
 
-    // --- Motion (3 rows; decisions 52, 74): the 6th column of tab 1 (Alpha Gen, Performance,
-    // Chunking, ROI, Cache, Motion), so Licence/Models overflow to tab 2, which Flame names after
-    // the next page ("Setup"). It took over the spacer column, and keeps its Version label, so a
-    // test in Flame shows which build is loaded.
-    // Decision 82: Memory joined this column (5 rows: 2 + 2 + 1), the only one with room left.
-    auto* gMotion = group("grpMotion", "Motion, Memory", main);
-    auto* hold = labelled(desc.defineChoiceParam(kPFrameHold), "Frame Hold",
-                          "For fast motion. The model packs 8 frames into one step, so motion "
-                          "within 8 frames can blur the matte. 2x/4x/8x repeat each frame so a "
-                          "step holds 4/2/1 source frames; processing takes about 2/4/8 times as long. "
-                          "Auto measures the motion (inside the ROI alpha, if any) and holds only "
-                          "the chunks that need it.");
-    for (const char* c : kFrameHoldNames) hold->appendOption(c);
-    hold->setDefault(0);
-    place(*hold, gMotion);
-    // Decision 82 (ofx/MEMORY.md): index stored; default Auto. Labels name the GPU each tier suits.
-    auto* mem = labelled(desc.defineChoiceParam(kPMemory), "Memory",
-                         kMps ? "Memory tiers are for NVIDIA GPUs; on this Mac the model always runs on the GPU."
-                              : "How the model uses GPU memory. Auto: picks Fast, Balanced or Low Memory "
-                                "at Process from the free GPU memory, this computer's RAM and the clip "
-                                "size (the log says which and why). Fast: the whole model on the GPU, "
-                                "your Precision. Balanced: fp8, the model's weights stay in this "
-                                "computer's RAM (about 27 GB, 34 GB while loading) and stream to the GPU; "
-                                "large chunks, nearly as fast. Low Memory: as Balanced, for 8-16 GB cards: "
-                                "short chunks, and the weights leave the GPU while a chunk is decoded "
-                                "if the decode needs the room. Balanced and Low Memory set Precision to fp8.");
-    for (const char* o : kMemoryTierNames) mem->appendOption(o);
-    mem->setDefault(int(MemoryTier::Auto));
-    mem->setEvaluateOnChange(false);
-    place(*mem, gMotion);
-    place(*label("version", "Version", LTXAG_VERSION " (" LTXAG_GIT ")"), gMotion);
+    // --- Advanced (3 rows): the first column of tab 2. VRAM Reserve and Save Default stay per
+    // node / per user as before; the Version label shows which build is loaded (Flame tests).
+    auto* gAdv = group("grpAdvanced", "Advanced", setupPage);
+    auto* head = labelled(desc.defineDoubleParam(kPHeadroom), "VRAM Reserve",
+                          "GPU memory (GB) kept free for Flame while processing.");
+    head->setRange(0.0, 256.0);
+    head->setDisplayRange(0.0, 32.0);
+    head->setDefault(d.headroomGB);
+    place(*head, gAdv);
+    place(*button(kPSaveDefault, "Save Default",
+                  "Use this node's Memory, Precision, Unload GPU and VRAM Reserve for every new "
+                  "LTX Alpha Gen node."),
+          gAdv);
+    place(*label("version", "Version", LTXAG_VERSION " (" LTXAG_GIT ")"), gAdv);
 
     // --- Licence (5 rows, per user) ---
     auto* gLic = group("grpLicence", "Licence", setupPage);
