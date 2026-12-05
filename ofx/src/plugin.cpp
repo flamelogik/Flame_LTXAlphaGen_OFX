@@ -1238,7 +1238,6 @@ class AlphaGenEffect : public OFX::ImageEffect {
       const ChunkChoice c = chooseChunkSize(chunkMode, t == MemoryTier::Fast ? fp8 : true, t, o, w, h, clipFrames,
                                             unload, head, hold);
       const bool ram = o == Offload::Off || ramFits(t, o, clipFrames, w, h);
-      if (c.fits && !ram && t != MemoryTier::Low) autoRamShort_ = true;  // a faster tier skipped for host RAM
       LOGI("memory auto: %s (offload %s) at %d frames/chunk: GPU %s%s, host RAM %s", kMemoryTierNames[int(t)],
            offloadArg(o), kSizeLen[c.size], c.fits ? "fits" : "does not fit",
            c.unload && !unload ? " with Unload GPU on" : "", ram ? "fits" : "does not fit");
@@ -1296,23 +1295,15 @@ class AlphaGenEffect : public OFX::ImageEffect {
          w, h, modelFrames, est.modelW, est.modelH, est.modelFrames, need, simNeed > 0.0 ? " (simulated)" : "",
          v.freeGB, reusable, head, available, v.ok ? "ok" : "unavailable", diskOK ? "allowed" : "off");
 
-    // The dialogs (user, 2026-12-05): plain words, only numbers a user knows (the parts go to the log).
-    // A refusal is an error of its own and wins. Everything else that would ask is collected into ONE
-    // Yes/No per Process: a plain headline (the issue's own, or "Warnings before processing"), why Auto chose a
-    // slower tier (if it did), one short line per issue, then the question and what Yes and No do as the last
-    // lines; the simulation line after them, if on. Flame labels the buttons Yes/No (OFX has no labels).
-    const std::string simLine =
-        simV > 0.0 || simR > 0.0
-            ? "\n\n(Simulation on: GPU " + (simV > 0.0 ? fmtGB(simV) + " GB" : std::string("real")) + ", RAM " +
-                  (simR > 0.0 ? fmtGB(simR) + " GB" : std::string("real")) + ")"
-            : std::string();
+    // The dialogs (user, 2026-12-05): say what does not fit, what is needed and what is available at most; no
+    // logic, no breakdown (both stay in the log). A refusal is an error of its own and wins. Everything else that
+    // would ask is collected into ONE short Yes/No per Process (the question visible without scrolling): a
+    // headline (the issue's own, or "Warnings before processing"), one line per issue, the question, what Yes and
+    // No do. With the simulation on, the headline ends "(simulated)". Flame labels the buttons Yes/No.
+    const std::string sim = simV > 0.0 || simR > 0.0 ? " (simulated)" : "";
     const std::string tierName = tierLabel(tier);
-    const std::string autoLine =
-        autoChose_ ? "\n\n" + tierName + " mode was chosen automatically: " +
-                         (autoRamShort_ ? "there is not enough free memory for the faster modes."
-                                        : "the GPU does not have enough free memory for the faster modes.")
-                   : std::string();
-    const std::string diskSlow = "about 40 minutes per chunk from a typical disk, a few minutes from a fast SSD";
+    const std::string diskSlow = "about 40 minutes per chunk from a typical disk";
+    const std::string startQ = "\n\nStart processing anyway?\n(Yes = start. No = cancel.)";
 
     // Decision 82: pinned offload memory cannot be swapped, so a run whose host-RAM need is above what is
     // free now is refused, no question (user, 2026-12-05). The Disk path is checked against its own need.
@@ -1320,8 +1311,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const double ramResident = residentWorkerRamGB();
     auto ramFor = [&](MemoryTier t, Offload o) { return estimateHostRam(t, o, clipFrames, w, h, hr.totalGB); };
     const double ramAvailable = hr.availableGB + ramResident;
-    std::vector<std::pair<std::string, std::string>> issues;  // headline, one short line: for the single question
-    std::string footer;               // when the host does not ask (decision 56 fallback B)
+    struct Issue {
+      std::string headline, text, bullet;  // alone: headline + text; with others: the bullet
+    };
+    std::vector<Issue> issues;
+    std::string footer;  // when the host does not ask (decision 56 fallback B)
     RamNeed ram;
     if (offload != Offload::Off) {
       ram = ramFor(tier, offload);
@@ -1334,26 +1328,27 @@ class AlphaGenEffect : public OFX::ImageEffect {
         const bool total = verdict == RamVerdict::ShortTotal;
         LOGW("preflight: host RAM need %.1f GB > %.1f GB %s: refused", ram.gb, total ? hr.totalGB : ramAvailable,
              total ? "total" : "available");
-        error("Not enough memory for " + tierName + " mode" + autoLine + "\n\nThis mode needs about " +
-              fmtGB(ram.gb) + " GB of free RAM. This computer has " + fmtGB(hr.totalGB) + " GB" +
-              (total ? ", which is not enough for this mode." : ", " + fmtGB(ramAvailable) + " GB of it free right now.") +
-              "\n\n" + (total ? "" : "Close other applications and try again. ") +
-              "If you must run it on this computer, see \"Running with little memory\" in the README." + simLine);
-        setPersistentMessage(OFX::Message::eMessageError, "",
-                             "Not processed: not enough memory for " + tierName +
-                                 " mode. See \"Running with little memory\" in the README.");
+        // One hint: a node not on Auto may fit another mode; on Auto, the README (or closing other applications
+        // when the computer has enough in total).
+        error("Not enough memory for " + tierName + " mode" + sim + "\n\nIt needs about " + fmtGB(ram.gb) +
+              " GB of free RAM. This computer has " + fmtGB(hr.totalGB) + " GB" +
+              (total ? "" : ", " + fmtGB(ramAvailable) + " GB of it free right now") + ".\n\n" +
+              (!autoNode ? "Try setting Memory to Auto."
+                         : total ? "See \"Running with little memory\" in the README."
+                                 : "Close other applications and try again."));
+        // No footer: the popup says it (a footer for the same event showed as a second dialog in Flame).
         return Preflight::Cancel;
       }
       if (offload == Offload::Disk) {
-        issues.emplace_back("Low Memory mode will be very slow on this computer", "Very slow: this computer has too little free RAM (" + fmtGB(ramAvailable) + " of " +
-                         fmtGB(hr.totalGB) + " GB) to hold the model, so it is read from disk for every step: " +
-                         diskSlow + ".");
+        issues.push_back({"Low Memory mode will be very slow here",
+                          "There is not enough free RAM to hold the model, so it is read from disk: " + diskSlow + ".",
+                          "Very slow: the model is read from disk, " + diskSlow + "."});
         footer = "Processing with the model read from disk: very slow.";
       }
     }
 
     bool warned = false;
-    if (v.ok && need > available) {
+    if (v.ok && gpuMayNotFit(need, available)) {
       // Decision 82: GPU-only does not fit but an offloading tier would: offer it, never switch silently.
       // Balanced first (faster), then Low Memory (RAM, or Disk when RAM does not fit and Disk is allowed).
       // offload is Off here, so the offer is the only issue; its No cancels.
@@ -1364,7 +1359,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         for (MemoryTier t : {MemoryTier::Balanced, MemoryTier::Low}) {
           const Offload o = offloadForTier(t, !hr.ok || ramFor(t, Offload::Ram).gb <= ramAvailable, diskOK);
           const double gb = vramNeed(true, t, o, w, h, modelFrames, !unload).gb;
-          if (alt == MemoryTier::Fast && gb <= available && (!hr.ok || ramFor(t, o).gb <= ramAvailable))
+          if (alt == MemoryTier::Fast && !gpuMayNotFit(gb, available) && (!hr.ok || ramFor(t, o).gb <= ramAvailable))
             alt = t, altOff = o, altGB = gb;
         }
         LOGI("preflight: GPU-only needs %.1f > %.1f GB -> offer %s (offload %s, %.1f GB GPU, %.1f GB RAM)", need,
@@ -1372,13 +1367,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
         if (alt != MemoryTier::Fast) {
           if (prep_) prep_->set(0.5, "Memory warning: answer the question in Flame", true);
           const std::string altName = tierLabel(alt);
-          std::string msg = "This clip may not fit in " + tierName + " mode" + autoLine + "\n\n- It needs about " +
-                            fmtGB(need) + " GB of GPU memory, " + fmtGB(available) + " GB are free.\n- " + altName + " mode needs less and runs a bit slower" +
-                            (prec == 0 ? ", in fp8." : ".");
-          if (altOff == Offload::Disk)
-            msg += "\n- Very slow: " + altName + " mode reads the model from disk for every step: " + diskSlow + ".";
-          msg += "\n\nSwitch to " + altName + " and process?\n(Yes = switch to " + altName +
-                 " and process. No = cancel.)" + simLine;
+          std::string msg = "This clip may not fit in " + tierName + " mode" + sim + "\n\nIt needs about " +
+                            fmtGB(need) + " GB; " + fmtGB(available) + " GB are free. " + altName +
+                            " needs less and is a bit slower.";
+          if (altOff == Offload::Disk) msg += " " + altName + " reads the model from disk: " + diskSlow + ".";
+          msg += "\n\nSwitch to " + altName + " and process?\n(Yes = switch and process. No = cancel.)";
           const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
           LOGI("preflight: memory tier offered, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
           if (reply == OFX::Message::eMessageReplyYes) {
@@ -1405,25 +1398,23 @@ class AlphaGenEffect : public OFX::ImageEffect {
       }
       LOGW("preflight: GPU %.1f GB total, %.1f free; Flame holds %.1f GB, LTX worker %.1f GB, other apps %.1f GB (%s)",
            v.totalGB, v.freeGB, flame, reusable, others, list.c_str());
-      issues.emplace_back("This clip may not fit in GPU memory", "It may not fit in GPU memory: it needs about " + fmtGB(need) + " GB, " + fmtGB(available) +
-                       " of " + fmtGB(v.totalGB) + " GB free. " +
-                       (kMps ? "If not, the Mac slows down badly; a smaller Chunk Size needs less."  // Metal swaps
-                             : "If not, the job stops with an error; Flame is not affected.") +
-                       (!kMps && prec == 0 ? " fp8 needs about 17 GB less." : ""));
+      issues.push_back({"This clip may not fit in GPU memory",
+                        "It needs about " + fmtGB(need) + " GB; at most " + fmtGB(available) + " GB are free.",
+                        "May not fit in GPU memory: needs about " + fmtGB(need) + " GB, at most " + fmtGB(available) +
+                            " GB free."});
       footer = "Processing although the clip may not fit in GPU memory (need ~" + fmtGB(need) + " GB, available " +
                fmtGB(available) + " GB).";
       warned = true;
     }
     if (!issues.empty()) {
       std::string lines;
-      for (const auto& s : issues) lines += "\n- " + s.second;
+      for (const auto& s : issues) lines += "\n- " + s.bullet;
       if (agreed) {
         // The user already said Yes to a switch that named these (82): no second question.
         LOGI("preflight: after the switch, not asked again:%s", lines.c_str());
       } else {
-        const std::string msg = (issues.size() > 1 ? std::string("Warnings before processing") : issues[0].first) +
-                                autoLine + "\n" + lines + "\n\nStart processing anyway?\n(Yes = start processing. "
-                                "No = cancel.)" + simLine;
+        const std::string msg = issues.size() > 1 ? "Warnings before processing" + sim + "\n" + lines + startQ
+                                                  : issues[0].headline + sim + "\n\n" + issues[0].text + startQ;
         if (prep_) prep_->set(0.5, "Memory warning: answer the question in Flame", true);
         const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
         LOGI("preflight: %d warning(s) in one question, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(issues.size()),
@@ -1523,7 +1514,6 @@ class AlphaGenEffect : public OFX::ImageEffect {
     bool unload = true;
     double head = 0.0;
     const MemoryTier nodeTier = memoryTier();  // decision 82: Fast on macOS
-    autoChose_ = autoRamShort_ = false;
     MemoryTier tier = nodeTier;
     Offload offload = Offload::Off;
     const bool diskOK = diskOffloadAllowed(cfg, LTXAG_DEV_BUILD);
@@ -1552,7 +1542,6 @@ class AlphaGenEffect : public OFX::ImageEffect {
              kMemoryTierNames[int(tier)]);
         tier = MemoryTier::Fast;
       }
-      autoChose_ = tier != MemoryTier::Fast;  // the faster tiers did not fit on the GPU
       LOGI("memory auto -> %s", kMemoryTierNames[int(tier)]);
     }
     offload = offloadFor(tier, n, roi.box.w, roi.box.h, diskOK);
@@ -1584,7 +1573,6 @@ class AlphaGenEffect : public OFX::ImageEffect {
       LOGI("process: the user chose memory %s%s; planning again", kMemoryTierNames[int(switchTo)],
            nodeTier == MemoryTier::Auto ? " for this run (node stays Auto)" : " for this node");
       if (nodeTier != MemoryTier::Auto) memory_->setValue(int(switchTo));
-      autoChose_ = false;  // the user chose it
       setPrecisionIfChanged(1);
       refreshSetupUi();
       tier = switchTo;
@@ -2061,8 +2049,6 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::BooleanParam* showMarker_;
   OFX::ChoiceParam* precision_;
   OFX::BooleanParam* unload_;
-  bool autoChose_ = false;     // this Process runs a slower tier that Memory Auto chose (the dialogs say so)
-  bool autoRamShort_ = false;  // ... and a faster tier was skipped for the host RAM, not the GPU
   OFX::DoubleParam* headroom_;
   OFX::BooleanParam* accept_;
   OFX::StringParam* tokenCaption_;

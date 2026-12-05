@@ -50,6 +50,11 @@ RamNeed estimateHostRam(MemoryTier t, Offload o, int frames, int width, int heig
 // question. ShortTotal: above the machine's total RAM too (a simulated total counts): no closing of other
 // applications helps. Without RAM numbers (ok false): fits.
 enum class RamVerdict { Fits, ShortNow, ShortTotal };
+
+// The GPU warning and the tier offer (user, 2026-12-05): only when the need exceeds what is available by more
+// than this, so a few hundred MB of estimate noise does not ask. The log keeps the exact numbers.
+constexpr double kGpuWarnTolerance = 0.5;  // GB
+inline bool gpuMayNotFit(double needGB, double availableGB) { return needGB > availableGB + kGpuWarnTolerance; }
 RamVerdict ramVerdict(double needGB, double availableGB, double totalGB, bool ok);
 
 // Diagnostics (decision 82, not for end users): $<env> if set, else the user-config key, else 0.

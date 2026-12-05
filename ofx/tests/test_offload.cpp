@@ -257,6 +257,10 @@ int main() {
     }
   }
 
+  // GPU warning tolerance: 0.4 GB over = no question, 0.6 GB over = the warning / offer.
+  check(!gpuMayNotFit(20.4, 20.0) && gpuMayNotFit(20.6, 20.0) && !gpuMayNotFit(19.0, 20.0),
+        "GPU warning only above available + 0.5 GB");
+
   std::printf(failures ? "%d failure(s)\n" : "test_offload: all checks passed\n", failures);
   return failures ? 1 : 0;
 }
