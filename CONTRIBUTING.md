@@ -28,9 +28,9 @@ release is made. User documentation is in [README.md](README.md).
 
 ## Test
 
-- **Unit tests:** `cd build && ctest --output-on-failure` (9 tests, no host or GPU needed).
+- **Unit tests:** `cd build && ctest --output-on-failure` (12 tests, no host or GPU needed).
 - **System test, fast tier** (a Flame-like OFX host drives the real plugin with a dummy worker;
-  about a minute, no GPU, model or Setup): `scripts/maintainer_test.sh --dev`. On macOS pass a
+  a few minutes, no GPU, model or Setup): `scripts/maintainer_test.sh --dev`. On macOS pass a
   python with numpy: `JOB_PYTHON=<python> CMAKE_ARGS=-DWORKER_TEST_PYTHON=<python> scripts/maintainer_test.sh --dev`.
   Run it after every feature or fix, on both platforms if you can.
 - **Full tier** (real model; needs a GPU machine or an Apple Silicon Mac with a completed Setup):
