@@ -12,7 +12,8 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 - `src/transport.*`: staged frame files, written with `write()`, never mmap (no SIGBUS in Flame).
 - `src/process.*`: `posix_spawn` in its own process group with a cleaned env (strips `PYTHON*`,
   `LD_LIBRARY_PATH`, `LD_PRELOAD`, `HF_TOKEN`; macOS also `DYLD_*`); detached launch via `sh &`.
-- `src/vram_estimate.*`: the memory model (decisions 34/56). `src/log.*`, `env_info.*`,
+- `src/vram_estimate.*`: the memory model (decisions 34/56; offload 82). `src/offload.*`: host-RAM need and the
+  memory simulation (82, pure). `src/log.*`, `env_info.*`,
   `marker.*` (marker + overlay), `user_config.*`, `half.h` (F16C; NEON on ARM64).
 - `src/platform.h` (64): `stagingDir`, `queryVram`, `queryGpuProcesses`, `processName`,
   `platformSnapshot`, `showTextFile`; CMakeLists.txt picks the files (another OS stops configure).
@@ -226,6 +227,34 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 - **Mac precision:** fp8 is refused at Process (MPS has none; 34) but stays in the dropdown (user
   2026-10-13: explains the difference, keeps stored indexes). **68:** `effectivePrecision()` makes
   "bf16" "fp16" if `transformer_fp16=1` (cache key, manifest, warning; the worker restarts).
+
+## Weight offload (decision 82, PROPOSED, built 2026-12-05, branch `feature/offload`)
+
+- Param `offload` **Off / RAM / Disk** (index stored, default Off = before 82; release builds too) in the 6th
+  column, now "Motion, Memory" (2 + 2 + 1 rows). On: Precision is set to fp8 and disabled (34: visible, not
+  silent); `precisionIndex()` is fp8 whenever offload is on. macOS: disabled, ignored (CUDA only). Not in the cache
+  key: RAM/Disk mattes are bit-identical to GPU-only at the same free GPU memory; the decode tiling
+  follows free memory, which was never in the key either (worker/CLAUDE.md). Manifest `offload`, `sim_vram_gb`, `sim_ram_gb`.
+- `estimateVramNeedOffload` (one formula; the kept wrapper holds little): 3.2 + 0.13 × Mpx·frames + context +
+  margin, capped at the GPU-only Unload-on estimate (at HD 145 the VAE decode is the peak: GPU-only with Unload on
+  41.3 GB, RAM offload 41.6). 720p 33/73/145 est 9.0/13.9/22.7 vs 8.1/13.2/22.4; HD 13.9/24.7/42.2 vs
+  12.7/24.3/41.6. Then at least **the decode planner's floor** (`decodePlannerFreeGB`) + 2.4 held + context:
+  upstream refuses a chunk unless this much is free at its start (it budgets the worker's 2× request
+  shape); 720p 33/73/145 9.3/12.1/13.6, HD 16.8/22.8/26.1 GB. So a **16 GB card runs 720p × 33 only, HD not at
+  all**; 24 GB (est.): HD × 33, 720p × 73. Offload pays most at short chunks (720p 33: 12.5 est vs 24 GB). Auto uses it
+  (same rule, longest that fits: with offload every chunk streams all weights each step, so fewer chunks is faster).
+- **Host RAM check** (`offload.*`, offload on only): pinned (RAM 34 GB while loading / 27 GB after; Disk 3.5) +
+  worker + staged frames and results (8 B per pixel·frame) + max(4 GB, 10 % of RAM) for Flame vs `MemAvailable`
+  + a resident worker's `rss_gb`. Over → Yes/No (pinned memory can't be swapped), No cancels.
+- **Offer:** GPU-only over budget, CUDA, no Sim VRAM GB → if the offload estimate fits the GPU, RAM (else Disk)
+  whose host need fits is offered; Yes sets the node's Offload + fp8 and plans again (the question says so); No
+  → the usual "Process anyway?". Never switched on silently.
+- **Simulation (diagnostic):** `$LTXAG_SIM_VRAM_GB` / `$LTXAG_SIM_RAM_GB`, else config keys `sim_vram_gb` /
+  `sim_ram_gb` (as `log_level`). `vramView`/`ramView`: total = sim, free = sim − what is really used (no GPU →
+  an empty card, so CI runs it); defaults, Auto, preflight, the offer use it; logged `SIMULATION ACTIVE` at INFO
+  per Process; the worker caps torch too. Not simulated: the host RAM the worker really gets (use
+  `MEM_CAP` in `tools/offload_measure.sh`), PCIe and disk speed. System test `offload_sim` (fast tier).
+- UNVERIFIED in Flame: layout of the 6th column, disabled Precision display, the offer dialog text.
 
 ## macOS platform layer (decisions 64, 65)
 
