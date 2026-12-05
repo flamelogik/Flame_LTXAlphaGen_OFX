@@ -136,9 +136,9 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 ## Resident worker (decisions 11/19/33/55)
 
 - `ltx_worker.py --serve ~/.cache/ltx-alphagen/run/worker.sock`, plus `worker.sock.json` `{pid,
-  precision, model_dir, state loading|ready|busy|failed, vram_gb}`; stdout/stderr to
+  precision, model_dir, state loading|ready|busy|failed|exiting, vram_gb}`; stdout/stderr to
   `run/worker.out`. One job per connection, sequentially. Another precision or model_dir → `restart`
-  (it exits; the client starts a matching one).
+  (it exits; the client waits for its pid to be gone, then starts a matching one: `MEMORY.md`).
 - Exits after a job with `unload: true`, after **5 min idle** (33; `$LTXAG_IDLE_TIMEOUT` for
   tests), or when `flame_pid` dies.
 - job.py's `ResidentChannel` starts the server (detached, own session) under an `flock`, connects,

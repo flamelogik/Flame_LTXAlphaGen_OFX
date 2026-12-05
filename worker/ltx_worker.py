@@ -724,8 +724,9 @@ def one_shot(a) -> int:  # noqa: ANN001
 # --------------------------------------------------------------------------- serve mode
 def request_matches(req: dict, a) -> bool:  # noqa: ANN001 - the server's argparse namespace
     """A request the loaded engine can serve; else the server restarts. Offload and the
-    simulated VRAM cap (82) load differently, like precision; Low Memory (82) needs a server that
-    rebuilds the transformer per chunk (an older client sends no rebuild_transformer: any server)."""
+    simulated VRAM cap (82) load differently, like precision; so does rebuilding the transformer per
+    chunk (job.py rebuild_transformer: GPU-only with Unload on, also when the plugin turned Unload on for
+    one run; an older client sends no rebuild_transformer: any server)."""
     return (req.get("precision") == a.precision and req.get("model_dir") == a.model_dir
             and req.get("offload", "off") == a.offload
             and float(req.get("sim_vram_gb", 0.0) or 0.0) == float(a.sim_vram_gb)
@@ -812,13 +813,35 @@ class Server:
                     break
         finally:
             srv.close()
-            for p in (self.sock_path, self.info_path):
-                try:
-                    os.unlink(p)
-                except FileNotFoundError:
-                    pass
+            # "exiting" until the memory is released: a job starting now waits for this pid (job.py
+            # _ensure_server) instead of loading next to it. The info file goes last.
+            self.write_info("exiting", reason)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.sock_path)
             log.info(f"server exiting: {reason}")
+            self.release()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.info_path)
         return 0
+
+    def release(self) -> None:
+        """Free the engine's GPU and pinned host memory before the process ends (streaming wrapper:
+        teardown + dispose; then the pipeline), so it is not left to interpreter shutdown."""
+        engine, self.engine = self.engine, None
+        if engine is None:
+            return
+        t0 = time.time()
+        with contextlib.suppress(Exception):
+            engine.drop_transformer()
+        accel = engine.accel
+        del engine
+        import gc
+
+        gc.collect()
+        with contextlib.suppress(Exception):
+            accel.empty_cache()
+        with contextlib.suppress(Exception):
+            log.info(f"engine released in {time.time() - t0:.1f} s, reserved now {accel.reserved_gb():.1f} GB")
 
     def handle(self, conn: socket.socket) -> str:
         conn.settimeout(None)

@@ -90,6 +90,37 @@ double availableGPU(const VramInfo& v, double residentGB, double reserveGB) {
   return have - reserveGB;
 }
 
+bool effectiveUnload(bool nodeUnload, bool fitsResident, bool fitsUnloaded) {
+  return nodeUnload || (!fitsResident && fitsUnloaded);
+}
+
+ChunkChoice chooseChunk(int mode, const double* needResident, const double* needUnloaded, double available,
+                        bool haveGpu, bool nodeUnload) {
+  auto pick = [&](const double* need) {
+    ChunkChoice c;
+    if (mode > 0) {
+      c.size = mode - 1;
+      c.fits = !haveGpu || need[c.size] <= available;
+      return c;
+    }
+    if (!haveGpu) return c;
+    for (int s = 0; s < kChunkSizes; ++s)
+      if (need[s] <= available) {
+        c.size = s;
+        return c;
+      }
+    c.size = kChunkSizes - 1, c.fits = false;
+    return c;
+  };
+  ChunkChoice c = pick(nodeUnload ? needUnloaded : needResident);
+  c.unload = nodeUnload;
+  if (!c.fits && !nodeUnload) {
+    ChunkChoice u = pick(needUnloaded);
+    if (effectiveUnload(false, false, u.fits)) c = u, c.unload = true;
+  }
+  return c;
+}
+
 HostRam simulateRam(const HostRam& real, double simGB) {
   if (simGB <= 0.0) return real;
   HostRam r = real;

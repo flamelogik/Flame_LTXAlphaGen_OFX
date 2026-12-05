@@ -98,6 +98,23 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   the host-RAM question asks (the user can only say No or risk it). Not in README (a hail mary).
 - **Saved setups:** the old `offload` param stays defined and hidden; RAM or Disk (1/2) load as Balanced once
   (Disk with a WARN), the old param reset. Save Default writes `memory=<key>`; new nodes take it (21).
+- **Per-run overrides** (user, 2026-12-05: stale preferences). A saved or per-node preference stays while the
+  hardware can take it; otherwise the plugin overrides it **for this run only**, by two classes:
+  - **matte-neutral** (Unload GPU, the kept streaming wrapper, the offload mode, the decode-tile fallback): may
+    be overridden per run, logged at INFO and shown in the footer; the param and Save Default are never
+    touched. Built for Unload GPU: effective Unload = node Unload || (the plan does not fit with the
+    transformer resident but fits without it) (`effectiveUnload`, `chooseChunk` in `offload.*`), in
+    `chooseChunkSize`, `pickAutoTier` (Fast with Unload on is tried **before** Balanced: a rebuild per chunk
+    costs ~7 s warm) and the preflight (before any offer or warning), for explicit tiers and Auto (an explicit
+    Fast that fits only unloaded runs Fast, unloaded, instead of offering offload). Log
+    `unload forced on for this run: <tier> fits only without the resident transformer (the node's Unload GPU
+    stays off)`; footer "Unload GPU on for this run: ..." (replaced at the next render, as every footer). The
+    manifest `unload` carries the run's value (also for the dummy), so job.py asks for per-chunk rebuilds and
+    the worker exits after the job; a kept server restarts first (`worker/MEMORY.md`). Offload estimates do
+    not depend on Unload, so it is never overridden there.
+  - **matte-changing** (Precision, an explicit Chunk Size, Frame Hold, Merge): never overridden silently; the
+    existing Yes/No offer or warning. Auto chunking takes the longest size that fits with the node's Unload;
+    it does not turn Unload on to get a longer chunk (the plan fits).
 - Manifest `memory` (the tier the run used) and `offload`; vramJson `memory`. Not in the cache key: mattes
   only differ where free memory changes the decode tiles, which was never in the key.
 - Tests: ctest `offload` (labels, keys, tier → offload, the flag, Balanced/Low estimates against the A/B);
@@ -105,7 +122,10 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   wrapper, job.py's `rebuild_transformer`); system test
   `memory_tiers` (fast tier: Auto picks Fast on 200 GB, Balanced on 16 GB, Low Memory on 10 GB; the bf16
   offer; Fast → Balanced offer; host-RAM question; Low with the flag off (RAM) and on (Disk, the time
-  warning); Save Default; old Offload values; macOS: disabled, runs as Fast).
+  warning); Save Default; old Offload values; a saved Unload off on a 28 GB card where Fast fits only unloaded,
+  explicit Fast and Auto: the log line, the plan and manifest `unload=True`, the node and config unchanged;
+  macOS: disabled, runs as Fast). ctest `offload` also covers `effectiveUnload` / `chooseChunk` (a 32 GB
+  simulated card, a 96 GB card with Flame holding 40 GB, an idle resident worker, offload).
 - UNVERIFIED: the Flame UI (GPU Memory column, disabled Precision, dialog texts), a real 8/12/16 GB card (only torch
   caps on a 96 GB card: the CUDA context, the display and PCIe speed of a small card are not simulated).
 

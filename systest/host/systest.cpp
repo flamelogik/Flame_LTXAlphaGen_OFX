@@ -1212,6 +1212,40 @@ void testMemoryTiers(Ctx& c) {
     CHECK(j.state == "done" && !asked(*in, m, ""), "10 GB: runs without a question: " + j.state + " " + j.message);
     CHECK(contains(log, "\"memory\": \"low\"") || contains(log, "memory low"), "the manifest says Low Memory");
   }
+  {
+    // Per-run override (ofx/MEMORY.md): a saved Unload GPU off on a card where Fast fits only without the
+    // resident transformer (fp8 720p Quarter: 28.3 GB resident, 22.7 unloaded; a 28 GB card, reserve 1).
+    // The run turns Unload on, says so, writes it into the manifest; the node keeps Unload off, no question.
+    auto cfg = readConfig();
+    cfg["unload"] = "0";
+    writeConfig(cfg);
+    auto u = c.node(sc);
+    c.readyConfig(u.get());
+    CHECK(u->getInt("unloadAfterRun") == 0, "saved default: Unload GPU off");
+    u->setDouble("headroomGB", 1.0);
+    u->setInt("precision", 1);
+    u->setInt("chunkSize", 3);  // Quarter: explicit, never changed
+    EnvVar v("LTXAG_SIM_VRAM_GB", "28"), r("LTXAG_SIM_RAM_GB", "64");
+    for (int tierIdx : {1, 0}) {  // explicit Fast, then Auto
+      u->setInt("memoryTier", tierIdx);
+      const size_t m = u->messages.size();
+      Job j = runJob(*u, c.jobTimeout());
+      const std::string log = logSince(mark);
+      const std::string what = tierIdx ? "Fast node" : "Auto node";
+      CHECK(j.state == "done" && !asked(*u, m, ""), what + ": runs without a question: " + j.state + " " + j.message);
+      CHECK(contains(log, "unload forced on for this run: Fast (32 GB+) fits only without the resident transformer"),
+            what + ": the override is logged");
+      CHECK(contains(log, "memory fast, offload off, unload on") && contains(log, "unload=True"),
+            what + ": the plan and the manifest carry Unload on");
+      CHECK(tierIdx || contains(log, "memory auto -> Fast (32 GB+)"), "Auto: Fast, not an offload tier");
+      CHECK(u->getInt("unloadAfterRun") == 0 && u->getInt("chunkSize") == 3 && u->getInt("precision") == 1,
+            what + ": the node keeps Unload off, Quarter, fp8");
+    }
+    CHECK(readConfig().at("unload") == "0", "the saved default is untouched");
+    cfg = readConfig();
+    cfg.erase("unload");
+    writeConfig(cfg);
+  }
   // Save Default stores the tier; a new node takes it.
   in->setInt("memoryTier", 2);
   in->press("saveAsDefault");

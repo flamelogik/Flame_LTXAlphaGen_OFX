@@ -160,6 +160,61 @@ int main() {
   check(autoSize(true, 1920, 1080, 145, 1000.0) == 0, "plenty of memory: Full");
   check(autoSize(true, 1920, 1080, 145, 0.5) == kChunkSizes - 1, "nothing fits: the smallest");
 
+  // Per-run overrides (ofx/MEMORY.md): Unload GPU off that does not fit is turned on for the run when that
+  // fits, before any offer of a higher tier; an explicit Chunk Size is never changed.
+  {
+    check(effectiveUnload(true, false, false) && effectiveUnload(true, true, true), "node Unload on: stays on");
+    check(!effectiveUnload(false, true, true), "fits resident: the node's Unload off stays");
+    check(effectiveUnload(false, false, true), "fits only unloaded: on for this run");
+    check(!effectiveUnload(false, false, false), "fits neither: off (the preflight offers or warns)");
+    // GPU-only needs per size (Full, Half, Quarter), resident and unloaded.
+    auto needs = [](bool fp8, int w, int h, bool resident, double* out) {
+      for (int s = 0; s < kChunkSizes; ++s) out[s] = estimateVramNeed(fp8, w, h, kSizeLen[s], resident).gb;
+    };
+    double res[kChunkSizes], unl[kChunkSizes];
+    // A simulated 32 GB card (Flame holds 2 GB of it, reserve 1): fp8 HD Quarter needs 32.5 GB with the
+    // transformer resident, 25.4 without.
+    VramInfo real;
+    real.ok = true, real.totalGB = 95.0, real.freeGB = 93.0;
+    const double small = availableGPU(simulateVram(real, 32.0), 0.0, 1.0);
+    needs(true, 1920, 1080, true, res);
+    needs(true, 1920, 1080, false, unl);
+    check(res[2] > small && unl[2] <= small, "32 GB sim: Quarter fits only unloaded");
+    ChunkChoice c = chooseChunk(3, res, unl, small, true, false);
+    check(c.size == 2 && c.fits && c.unload, "32 GB sim, Quarter, Unload off: Quarter, on for this run");
+    c = chooseChunk(0, res, unl, small, true, false);
+    check(c.size == 2 && c.fits && c.unload, "32 GB sim, Auto, Unload off: Quarter, on for this run");
+    c = chooseChunk(1, res, unl, small, true, false);
+    check(c.size == 0 && !c.fits && !c.unload, "32 GB sim, explicit Full: kept, not fitting, Unload stays off");
+    c = chooseChunk(3, res, unl, small, true, true);
+    check(c.size == 2 && c.fits && c.unload, "Unload on: unchanged");
+    // A real 96 GB card with Flame holding 40 GB (reserve 2.7): bf16 HD Half needs 56.7 resident, 48.7 not.
+    VramInfo big;
+    big.ok = true, big.totalGB = 95.0, big.freeGB = 56.0;
+    const double avail = availableGPU(big, 0.0, 2.7);
+    needs(false, 1920, 1080, true, res);
+    needs(false, 1920, 1080, false, unl);
+    c = chooseChunk(2, res, unl, avail, true, false);
+    check(c.size == 1 && c.fits && c.unload, "96 GB, bf16 Half, Unload off: on for this run");
+    c = chooseChunk(1, res, unl, avail, true, false);
+    check(c.size == 0 && !c.fits && !c.unload, "96 GB, bf16 Full: fits neither way, Unload stays off");
+    c = chooseChunk(0, res, unl, avail, true, false);
+    check(c.size == 2 && c.fits && !c.unload, "96 GB, bf16 Auto: Quarter fits resident, Unload stays off");
+    // An idle resident worker (37 GB) counts, capped at the card; with plenty, nothing changes.
+    big.freeGB = 20.0;
+    c = chooseChunk(2, res, unl, availableGPU(big, 37.0, 2.7), true, false);
+    check(c.size == 1 && c.fits && c.unload, "idle resident worker credited: same result");
+    c = chooseChunk(2, res, unl, 200.0, true, false);
+    check(c.fits && !c.unload, "plenty of memory: Unload stays off");
+    // Offload estimates do not depend on Unload: never changed there.
+    double off[kChunkSizes];
+    for (int s = 0; s < kChunkSizes; ++s) off[s] = estimateVramNeedOffload(1920, 1080, kSizeLen[s]).gb;
+    c = chooseChunk(3, off, off, 5.0, true, false);
+    check(!c.fits && !c.unload, "offload: Unload untouched");
+    c = chooseChunk(0, res, unl, 0.0, false, false);
+    check(c.size == 0 && c.fits && !c.unload, "no GPU numbers: Full, unchanged");
+  }
+
   std::printf(failures ? "%d failure(s)\n" : "test_offload: all checks passed\n", failures);
   return failures ? 1 : 0;
 }

@@ -6,6 +6,7 @@
 
 #include <string>
 
+#include "chunk_plan.h"
 #include "platform.h"
 #include "user_config.h"
 
@@ -52,5 +53,21 @@ HostRam simulateRam(const HostRam& real, double simGB);
 // more than the card's total (a simulated card is smaller than the worker that is still holding the
 // real one), minus the reserve. Without GPU numbers (v.ok false): free + resident - reserve.
 double availableGPU(const VramInfo& v, double residentGB, double reserveGB);
+
+// Stale preferences (ofx/MEMORY.md "Per-run overrides"): a matte-neutral setting the node or Save Default
+// asks for stays while the hardware can take it, else this run overrides it (logged, the param untouched).
+// Unload GPU: on for this run when the plan does not fit with the transformer resident but fits without it.
+bool effectiveUnload(bool nodeUnload, bool fitsResident, bool fitsUnloaded);
+struct ChunkChoice {
+  int size = 0;        // Chunk Size index (kSizeLen)
+  bool unload = true;  // the run's effective Unload GPU
+  bool fits = true;    // whether that size fits (false: the preflight warns or offers a tier)
+};
+// Chunk Size `mode` (0 Auto, else the fixed size mode-1, never changed: it changes the matte) with the
+// node's Unload, else, only if that does not fit, with Unload on (a transformer rebuild per chunk is
+// cheaper than a higher offload tier). Auto: the longest size that fits, else the smallest.
+// needResident / needUnloaded: GPU need per size index (kChunkSizes entries); haveGpu false: Full, fits.
+ChunkChoice chooseChunk(int mode, const double* needResident, const double* needUnloaded, double available,
+                        bool haveGpu, bool nodeUnload);
 
 }  // namespace ltxag

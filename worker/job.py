@@ -302,6 +302,16 @@ def rebuild_transformer(m: dict) -> bool:
     return bool(m.get("unload", True)) and m.get("offload", "off") == "off"
 
 
+def pid_gone(pid: int) -> bool:
+    """Exited, a zombie of ours included (reaped here: kill(pid, 0) answers for zombies)."""
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return True
+    except ChildProcessError:
+        pass
+    return not pid_alive(pid)
+
+
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -310,6 +320,9 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+EXIT_WAIT_S = float(os.environ.get("LTXAG_EXIT_WAIT", "120"))  # a replaced server's teardown (tests shorten it)
 
 
 class ResidentChannel:
@@ -331,7 +344,7 @@ class ResidentChannel:
             if first == "restart":
                 log.info(f"resident worker (pid {self.server_pid}) has other settings; replacing it")
                 conn.close()
-                self._wait_exit(self.server_pid, 60)
+                self._wait_gone(self.server_pid)
                 continue
             log.info(f"resident worker pid {self.server_pid} accepted the job (attempt {attempt + 1})")
             self.lines.put(first)
@@ -358,6 +371,10 @@ class ResidentChannel:
         with open(self.sock_path + ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)  # one starter at a time (two Process presses)
             info = self._info()
+            if info.get("pid") and pid_alive(info["pid"]) and info.get("state") == "exiting":
+                log.info(f"resident worker pid {info['pid']} is exiting ({info.get('message', '')}); waiting for it")
+                self._wait_gone(info["pid"])
+                info = {}
             if info.get("pid") and pid_alive(info["pid"]) and info.get("state") in ("loading", "ready", "busy"):
                 self.server_pid = info["pid"]
                 log.info(f"reusing resident worker pid {self.server_pid} ({info.get('state')}, "
@@ -404,11 +421,17 @@ class ResidentChannel:
                 time.sleep(0.3)
         raise RuntimeError("timed out waiting for the resident worker")
 
-    @staticmethod
-    def _wait_exit(pid: int, seconds: float) -> None:
-        deadline = time.time() + seconds
-        while pid_alive(pid) and time.time() < deadline:
-            time.sleep(0.2)
+    def _wait_gone(self, pid: int) -> None:
+        """A replaced or exiting server must be gone before another one loads: its GPU and pinned host
+        memory are released only with the process. Not gone in time = an error, never a second load."""
+        t0, seconds = time.time(), EXIT_WAIT_S
+        while time.time() - t0 < seconds:
+            if pid_gone(pid):
+                log.info(f"resident worker pid {pid} exited after {time.time() - t0:.1f} s; its memory is free")
+                return
+            time.sleep(0.1)
+        raise RuntimeError(f"the previous worker (pid {pid}) did not exit within {seconds:.0f} s and still holds "
+                           "its memory; not starting another next to it")
 
     def kill(self) -> None:
         # Cancel must really free the GPU (Mac test 2026-10-13: GPU looked busy after a Cancel,
@@ -467,7 +490,7 @@ def main() -> int:
     cache.mark_pending(root, keys, os.getpid())
     t_start = time.time()
     log.info(f"start: {m['frames']} frames {m['width']}x{m['height']}, chunks={chunks}, "
-             f"merge={merge} roi={roi} holds={m.get('holds')} precision={m['precision']} offload={m.get('offload', 'off')} "
+             f"merge={merge} roi={roi} holds={m.get('holds')} precision={m['precision']} offload={m.get('offload', 'off')} unload={m.get('unload', True)} "
              f"sim_vram_gb={m.get('sim_vram_gb', 0)} simulate={m['simulate']} sim_seconds={m['seconds']} "
              f"python={sys.executable} {sys.version.split()[0]} ui={ui}")
     cache.write_status(root, job_id, "running", "", chunks_done=0, chunks=len(chunks),

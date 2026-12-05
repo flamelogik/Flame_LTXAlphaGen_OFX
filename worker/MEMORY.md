@@ -17,6 +17,20 @@ Worker side of the Memory tiers (`ofx/MEMORY.md` has the plugin side). Split out
   as `_streaming_model`, `blocks.py:201-225`) and kept for the job, Unload on or off (job.py `rebuild_transformer`
   is true only for GPU-only with Unload on; with Unload on the server ends after the job); `drop_transformer` calls
   `teardown()` + `dispose()`. Another offload mode or VRAM cap restarts the server (`request_matches`).
+- **Replacing a resident server** (verified 2026-12-05): a request the server can't serve (`request_matches`: precision,
+  model folder, offload mode, VRAM cap, `rebuild_transformer`) gets `restart`; the server leaves its loop, writes its
+  info file as state `exiting` (pid kept), removes the socket, releases the engine (`Server.release`), removes the
+  info file and exits. job.py (`ResidentChannel`) waits for that pid to be gone (`_wait_gone`, reaping a child of
+  its own; `$LTXAG_EXIT_WAIT`, 120 s) before it starts the next server, and a server found `exiting` is waited for
+  the same way; not gone in time is an error, never a second load next to it. So the plugin's per-run Unload on
+  (`ofx/MEMORY.md` "Per-run overrides") after an Unload-off run restarts the kept GPU-only server, and the new one
+  loads only after the old one's memory is free. Offload requests ask for no rebuild, so a matching server is
+  reused (the wrapper stays; release per chunk below) and exits after the job if Unload is on; the plugin never
+  turns Unload on for offload (its estimate does not depend on it). Measured (`tools/unload_restart_smoke.py`, fp8
+  960×540×49): run 1 Unload off held 20.2 GB; run 2 Unload on: `restart`, old pid gone 1.0 s later, new server
+  started 1 ms after that; GPU back to the 0.4 GB baseline in between; matte ok. `release()` left 18.3 GB
+  reserved for a kept GPU-only transformer (something else still references it), freed by the exit itself.
+  pytest: `test_offload.py` against `tests/fake_resident.py` (order, the `exiting` wait, the timeout error).
 - **Release per chunk** (`Engine.release_for_chunk`, before each chunk, CUDA + offload + kept server): the kept
   wrapper (2.4 GB at HD, 2.0 at 720p; measured as reserved before/after its build) stays on the GPU through the
   decode, so the DiffVAE planner is asked for the native-size plan (`tiling_config_for_vae(free_bytes=)`,

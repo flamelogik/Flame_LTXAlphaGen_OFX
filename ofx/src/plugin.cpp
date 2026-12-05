@@ -1195,30 +1195,24 @@ class AlphaGenEffect : public OFX::ImageEffect {
   // memory, else the smallest. Without NVML it takes Full. The overlap goes with the size.
   // With a Frame Hold (74) the model frames of a chunk are what counts. With offload (82) every
   // chunk streams all weights on every step, so the cost is per chunk: the longest that fits is
-  // also the fastest (the same rule, on the offload estimate). `fits`: whether the size taken fits.
-  int chooseChunkSize(int mode, bool fp8, MemoryTier tier, Offload offload, int w, int h, int frames, bool resident,
-                      double head, int hold, bool* fits = nullptr) {
+  // also the fastest (the same rule, on the offload estimate). Unload GPU off (`unload` false) that
+  // does not fit but would with it on: on for this run (chooseChunk, ofx/MEMORY.md "Per-run overrides").
+  ChunkChoice chooseChunkSize(int mode, bool fp8, MemoryTier tier, Offload offload, int w, int h, int frames,
+                              bool unload, double head, int hold) {
     const VramInfo v = vramView();
     unsigned pid = 0;
     const double available = availableGPU(v, residentWorkerGB(pid), head);
-    auto needFor = [&](int s) {
-      return vramNeed(fp8, tier, offload, w, h, heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold),
-                      resident).gb;
-    };
-    if (fits) *fits = true;
-    if (mode > 0) {
-      if (fits && v.ok) *fits = needFor(mode - 1) <= available;
-      return mode - 1;
-    }
-    if (!v.ok) return 0;
+    double needRes[kChunkSizes], needUnl[kChunkSizes];
     for (int s = 0; s < kChunkSizes; ++s) {
-      const double need = needFor(s);
-      LOGI("chunk size auto: %d frames/chunk needs %.1f GB (%s, offload %s), available %.1f GB", kSizeLen[s], need,
-           kMemoryTierKeys[int(tier)], offloadArg(offload), available);
-      if (need <= available) return s;
+      const int mf = heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold);
+      needRes[s] = vramNeed(fp8, tier, offload, w, h, mf, true).gb;
+      needUnl[s] = vramNeed(fp8, tier, offload, w, h, mf, false).gb;
+      if (mode == 0 && v.ok)
+        LOGI("chunk size auto: %d frames/chunk needs %.1f GB (%.1f with the transformer resident; %s, offload %s), "
+             "available %.1f GB", kSizeLen[s], needUnl[s], needRes[s], kMemoryTierKeys[int(tier)], offloadArg(offload),
+             available);
     }
-    if (fits) *fits = false;
-    return kChunkSizes - 1;
+    return chooseChunk(mode, needRes, needUnl, available, v.ok, unload);
   }
 
   // Decision 82: host RAM for an offload mode against what is available (a resident worker's counts).
@@ -1233,19 +1227,23 @@ class AlphaGenEffect : public OFX::ImageEffect {
   }
 
   // Decision 82, Memory Auto: the first of Fast, Balanced, Low Memory whose GPU estimate (at the chunk
-  // size Chunk Size would take) and host RAM need both fit. Nothing fits on the GPU: Low Memory, the
-  // least demanding, and the preflight asks (GPU or host memory). Disk is asked about too.
-  MemoryTier pickAutoTier(int chunkMode, bool fp8, int w, int h, int clipFrames, bool unload, double head,
+  // size Chunk Size would take) and host RAM need both fit. Fast is tried with Unload on before a higher
+  // tier (`unload` in/out: on for this run if Fast fits only that way). Nothing fits on the GPU: Low
+  // Memory, the least demanding, and the preflight asks (GPU or host memory). Disk is asked about too.
+  MemoryTier pickAutoTier(int chunkMode, bool fp8, int w, int h, int clipFrames, bool& unload, double head,
                           int hold, bool diskOK) {
     for (MemoryTier t : {MemoryTier::Fast, MemoryTier::Balanced, MemoryTier::Low}) {
       const Offload o = offloadFor(t, clipFrames, w, h, diskOK);
-      bool gpu = false;
-      const int s = chooseChunkSize(chunkMode, t == MemoryTier::Fast ? fp8 : true, t, o, w, h, clipFrames, !unload,
-                                    head, hold, &gpu);
+      const ChunkChoice c = chooseChunkSize(chunkMode, t == MemoryTier::Fast ? fp8 : true, t, o, w, h, clipFrames,
+                                            unload, head, hold);
       const bool ram = o == Offload::Off || ramFits(o, clipFrames, w, h);
-      LOGI("memory auto: %s (offload %s) at %d frames/chunk: GPU %s, host RAM %s", kMemoryTierNames[int(t)],
-           offloadArg(o), kSizeLen[s], gpu ? "fits" : "does not fit", ram ? "fits" : "does not fit");
-      if (gpu && ram) return t;
+      LOGI("memory auto: %s (offload %s) at %d frames/chunk: GPU %s%s, host RAM %s", kMemoryTierNames[int(t)],
+           offloadArg(o), kSizeLen[c.size], c.fits ? "fits" : "does not fit",
+           c.unload && !unload ? " with Unload GPU on" : "", ram ? "fits" : "does not fit");
+      if (c.fits && ram) {
+        unload = c.unload;
+        return t;
+      }
     }
     return MemoryTier::Low;
   }
@@ -1274,25 +1272,34 @@ class AlphaGenEffect : public OFX::ImageEffect {
   // modelFrames: of the largest chunk, holds included (74/75). clipFrames: all staged frames.
   // tier: what this run uses (Auto resolved). SwitchTier: the user accepted an offloading tier
   // (`switchTo`) instead of a GPU-only run that may not fit (82); the caller applies it and plans again.
+  // unload: the run's Unload GPU (in/out): set on for this run when GPU-only fits only that way, before any
+  // question (ofx/MEMORY.md "Per-run overrides").
   Preflight preflight(int modelFrames, int w, int h, int clipFrames, MemoryTier tier, Offload offload, bool diskOK,
-                      MemoryTier& switchTo, std::string& vramJson) {
+                      bool& unload, MemoryTier& switchTo, std::string& vramJson) {
     const int prec = precisionIndex();
     double head = 0.0, simNeed = 0.0;
-    bool unload = true;
     headroom_->getValue(head);
-    unload_->getValue(unload);
     simNeed_->getValue(simNeed);
     const bool autoNode = memoryTier() == MemoryTier::Auto;
     const double simV = simVramGB(), simR = simRamGB();
     if (simV > 0.0 || simR > 0.0)
       LOGI("preflight: SIMULATION ACTIVE (decision 82, diagnostic): GPU as %s GB, host RAM as %s GB",
            simV > 0.0 ? fmtGB(simV).c_str() : "real", simR > 0.0 ? fmtGB(simR).c_str() : "real");
-    const VramNeed est = vramNeed(prec == 1, tier, offload, w, h, modelFrames, !unload);
-    const double need = simNeed > 0.0 ? simNeed : est.gb;
+    VramNeed est = vramNeed(prec == 1, tier, offload, w, h, modelFrames, !unload);
     const VramInfo v = vramView();
     unsigned workerPid = 0;
     const double reusable = residentWorkerGB(workerPid);
     const double available = availableGPU(v, reusable, head);
+    if (v.ok && simNeed <= 0.0 && !unload) {  // matte-neutral: Unload on before any offer or warning
+      const VramNeed unloaded = vramNeed(prec == 1, tier, offload, w, h, modelFrames, false);
+      if (effectiveUnload(false, est.gb <= available, unloaded.gb <= available)) {
+        LOGI("preflight: %.1f GB with the transformer resident > %.1f GB available, %.1f GB without it: Unload "
+             "GPU on for this run", est.gb, available, unloaded.gb);
+        unload = true;
+        est = unloaded;
+      }
+    }
+    const double need = simNeed > 0.0 ? simNeed : est.gb;
     LOGI("preflight: memory %s%s, %s offload %s %dx%d largest chunk %d model frames -> model %dx%dx%d, need %.1f "
          "GB%s; free %.1f + resident %.1f - reserve %.1f = %.1f GB available (nvml %s); disk offload %s",
          kMemoryTierKeys[int(tier)], autoNode ? " (auto)" : "", effectivePrecision(prec).c_str(), offloadArg(offload),
@@ -1521,9 +1528,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const int planHold = hold == 0 ? kAutoMaxHold : hold;
     int sizeIdx = 0, overlap = 0, modelFrames = 0;
     std::vector<Chunk> chunks;
+    // Per-run overrides (ofx/MEMORY.md): Unload GPU is matte-neutral; the run turns it on when the plan fits
+    // only that way. The param (and Save Default) keep the node's value; the manifest gets the run's.
+    bool runUnload = unload;
     // Decision 82: Memory Auto picks the tier now, from the free GPU memory, the host RAM and the crop.
     if (nodeTier == MemoryTier::Auto) {
-      tier = pickAutoTier(chunkMode, prec == 1, roi.box.w, roi.box.h, n, unload, head, planHold, diskOK);
+      tier = pickAutoTier(chunkMode, prec == 1, roi.box.w, roi.box.h, n, runUnload, head, planHold, diskOK);
       if (offloadTier(tier) && prec == 0) {
         // Offloading runs fp8: a bf16 node is not switched silently (34); the preflight offers it.
         LOGI("memory auto: %s fits but needs fp8 (Precision is bf16): GPU-only, the preflight asks",
@@ -1534,7 +1544,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
     }
     offload = offloadFor(tier, n, roi.box.w, roi.box.h, diskOK);
     auto plan = [&] {
-      sizeIdx = chooseChunkSize(chunkMode, prec == 1, tier, offload, roi.box.w, roi.box.h, n, !unload, head, planHold);
+      const ChunkChoice cc =
+          chooseChunkSize(chunkMode, prec == 1, tier, offload, roi.box.w, roi.box.h, n, runUnload, head, planHold);
+      sizeIdx = cc.size, runUnload = cc.unload;
       overlap = hold == 0 ? kSizeOverlap[sizeIdx] : heldOverlap(sizeIdx, hold);
       chunks.clear();
       modelFrames = std::min(kSizeLen[sizeIdx], heldModelFrames(n, planHold));
@@ -1543,15 +1555,15 @@ class AlphaGenEffect : public OFX::ImageEffect {
         modelFrames = 0;
         for (auto& c : chunks) c.hold = hold, modelFrames = std::max(modelFrames, heldModelFrames(c.len, hold));
       }
-      LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s; memory %s, offload %s",
-           kChunkSizeNames[chunkMode], kSizeLen[sizeIdx], overlap,
+      LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s; memory %s, offload %s, "
+           "unload %s", kChunkSizeNames[chunkMode], kSizeLen[sizeIdx], overlap,
            kFrameHoldNames[std::min(4, std::max(0, frameHoldIndex()))], kMergeNames[mergeMode],
-           kMemoryTierKeys[int(tier)], offloadArg(offload));
+           kMemoryTierKeys[int(tier)], offloadArg(offload), runUnload ? "on" : "off");
     };
     plan();
     std::string vramJson;
     MemoryTier switchTo = MemoryTier::Fast;
-    Preflight pf = preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, switchTo, vramJson);
+    Preflight pf = preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, runUnload, switchTo, vramJson);
     if (pf == Preflight::SwitchTier) {
       // Decision 82: the user said Yes to an offloading tier. The node shows it (an explicit tier on the
       // node, Auto stays Auto; Precision fp8), so render's cache key and later runs match this one.
@@ -1563,10 +1575,22 @@ class AlphaGenEffect : public OFX::ImageEffect {
       tier = switchTo;
       offload = offloadFor(tier, n, roi.box.w, roi.box.h, diskOK);
       prec = 1;
+      runUnload = unload;
       plan();
-      pf = preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, switchTo, vramJson);
+      pf = preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, runUnload, switchTo, vramJson);
     }
     if (pf != Preflight::Go) return;
+    if (runUnload && !unload) {
+      LOGI("unload forced on for this run: %s fits only without the resident transformer (the node's Unload GPU "
+           "stays off)", kMemoryTierNames[int(tier)]);
+      try {
+        setPersistentMessage(OFX::Message::eMessageMessage, "",
+                             std::string("Unload GPU on for this run: ") + kMemoryTierNames[int(tier)] +
+                                 " fits only without the resident model.");
+      } catch (const std::exception& e) {
+        LOGW("process: persistent message FAILED: %s", e.what());
+      }
+    }
     if (prep_ && prep_->cancelled()) return prepCancelled();
     const std::string sig = paramSignature(&roi);
     const std::string root = cacheRoot();
@@ -1721,8 +1745,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
       js << ",\"worker_python\":" << jsonStr(ltxPython) << ",\"worker_args\":[\"--model-dir\","
          << jsonStr(modelDir) << ",\"--embeddings\"," << jsonStr(root + "/prompt-empty.safetensors")
          << "],\"worker_socket\":" << jsonStr(workerSocket()) << ",\"model_dir\":" << jsonStr(modelDir)
-         << ",\"unload\":" << (unload ? "true" : "false") << ",\"ocio_config\":\"\",\"seed\":1234";
+         << ",\"ocio_config\":\"\",\"seed\":1234";
     }
+    js << ",\"unload\":" << (runUnload ? "true" : "false");  // the run's, so the worker unloads after it
     js
        << ",\"seconds\":" << seconds << ",\"simulate\":" << jsonStr(kSimulations[sim])
        << ",\"precision\":" << jsonStr(effectivePrecision(prec)) << ",\"memory\":" << jsonStr(kMemoryTierKeys[int(tier)])

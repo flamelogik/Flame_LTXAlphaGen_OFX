@@ -238,6 +238,81 @@ class JobOffloadTest(unittest.TestCase):
         for m, want in cases:
             self.assertEqual(job.rebuild_transformer(m), want, m)
 
+    def test_forced_unload_restarts_a_keeping_server(self):
+        # Per-run override (ofx/MEMORY.md): the plugin writes the run's Unload into the manifest. A server
+        # left resident by an Unload-off run keeps its transformer; this run's request needs per-chunk
+        # rebuilds, so the server restarts (its memory is freed), and it exits after the job.
+        import job
+
+        kept = types.SimpleNamespace(precision="fp8", model_dir="/m", offload="off", sim_vram_gb=0.0,
+                                     rebuild_transformer=False)
+        m = {"precision": "fp8", "model_dir": "/m", "offload": "off", "unload": True}
+        req = {**m, "rebuild_transformer": job.rebuild_transformer(m)}
+        self.assertFalse(ltx_worker.request_matches(req, kept))
+        rebuilding = types.SimpleNamespace(**{**vars(kept), "rebuild_transformer": True})
+        self.assertTrue(ltx_worker.request_matches(req, rebuilding))
+        # The node's own Unload off (no override): the kept server is reused.
+        m_off = {**m, "unload": False}
+        self.assertTrue(ltx_worker.request_matches({**m_off, "rebuild_transformer": job.rebuild_transformer(m_off)},
+                                                   kept))
+
+    def _resident(self, root, request, delay="1.5"):
+        """job.py's ResidentChannel against the fake server (tests/fake_resident.py)."""
+        import job
+
+        m = {"worker_socket": os.path.join(root, "run", "worker.sock"), "worker_python": sys.executable,
+             "worker": os.path.join(HERE, "fake_resident.py"), "precision": "fp8", "flame_pid": 0}
+        stub = types.SimpleNamespace(cancelled=lambda: False, note=lambda *_: None)
+        env = {"HOME": root, "FAKE_LOG": os.path.join(root, "fake.log"), "FAKE_EXIT_DELAY": delay}
+        with mock.patch.dict(os.environ, env):
+            ch = job.ResidentChannel(m, {"precision": "fp8", "offload": "off", **request}, stub, stub)
+            lines = []
+            while not lines or lines[-1] not in ("done", job.EOF_LINE):
+                lines.append(ch.lines.get(timeout=10))
+            ch.conn.close()
+        return ch, lines
+
+    @staticmethod
+    def _events(root):
+        with open(os.path.join(root, "fake.log")) as f:
+            return [(w, int(p), float(t)) for w, p, t in (line.split() for line in f)]
+
+    def test_replaced_server_is_gone_before_the_next_loads(self):
+        # Run 1: Unload off (server stays). Run 2: Unload on for this run (GPU-only -> rebuild per chunk):
+        # the kept server answers "restart"; its exit (1.5 s of releasing memory) must end before the
+        # new server starts loading.
+        with tempfile.TemporaryDirectory() as root:
+            ch1, lines = self._resident(root, {"unload": False, "rebuild_transformer": False})
+            self.assertEqual(lines[-1], "done")
+            ch2, lines = self._resident(root, {"unload": True, "rebuild_transformer": True})
+            self.assertEqual(lines[-1], "done")
+            ev = self._events(root)
+            first, second = ch1.server_pid, ch2.server_pid
+            self.assertNotEqual(first, second)
+            exit1 = next(t for w, p, t in ev if w == "exit" and p == first)
+            load2 = next(t for w, p, t in ev if w == "load" and p == second)
+            self.assertLess(exit1, load2)
+
+    def test_exiting_server_is_waited_for(self):
+        # A server that exits after an Unload job is still releasing its memory (info state "exiting")
+        # when the next job starts: that job waits for it instead of loading next to it.
+        with tempfile.TemporaryDirectory() as root:
+            ch1, _ = self._resident(root, {"unload": True, "rebuild_transformer": True}, delay="2")
+            ch2, _ = self._resident(root, {"unload": True, "rebuild_transformer": True}, delay="0")
+            ev = self._events(root)
+            exit1 = next(t for w, p, t in ev if w == "exit" and p == ch1.server_pid)
+            load2 = next(t for w, p, t in ev if w == "load" and p == ch2.server_pid)
+            self.assertLess(exit1, load2)
+
+    def test_a_server_that_does_not_exit_is_an_error(self):
+        import job
+
+        with tempfile.TemporaryDirectory() as root:
+            self._resident(root, {"unload": False, "rebuild_transformer": False}, delay="30")
+            with mock.patch.object(job, "EXIT_WAIT_S", 1.0), self.assertRaises(RuntimeError) as err:
+                self._resident(root, {"unload": True, "rebuild_transformer": True})
+            self.assertIn("did not exit", str(err.exception))
+
     def test_csv_marks_offload_runs(self):
         import job
 
