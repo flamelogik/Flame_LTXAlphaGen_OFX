@@ -274,6 +274,9 @@ Job runJob(Instance& in, double timeout, const std::function<void(Job&)>& during
     if (during) during(j);
     sleepMs(250);
   }
+  // job.py writes the final state a moment before it clears its pending markers and exits; on a slow
+  // machine (a CI runner) the next Process would meet them and be refused (decision 78).
+  for (double w = now(); now() - w < 20 && !listDir(cacheRoot(in) + "/pending").empty();) sleepMs(100);
   sleepMs(1200);  // the plugin's watcher polls every 0.5 s
   in.pumpUi();
   return j;
