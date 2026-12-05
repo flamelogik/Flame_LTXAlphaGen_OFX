@@ -36,7 +36,24 @@ VramNeed padded(int width, int height, int frames, double& mpx) {
 // 41.3), so the need is capped at the GPU-only, transformer-released estimate.
 constexpr double kOffloadBase = 3.2;
 constexpr double kOffloadPerMpxFrame = 0.13;
+// Upstream's DiffVAE decode planner (`recommended_decode_tiling_config`, diffusion_tiling.py:261) wants
+// this much free memory at chunk start or refuses the chunk (`too_large`). The worker asks for 2x width
+// and height (stage 1 native), and the planner budgets that 2x shape. Per model frame count: a + b x
+// native Mpx, an upper bound on a 0.2-8.4 native Mpx grid (planner bisected on the CPU, worker/CLAUDE.md 82;
+// within 0.1 GB, 73 frames up to 1.3 GB over). Longer counts in between take the next row.
+struct PlannerRow { int frames; double a, b; };
+constexpr PlannerRow kPlanner[] = {{9, 3.24, 4.74},  {17, 3.25, 5.32}, {33, 3.24, 6.49},  {49, 3.24, 7.65},
+                                   {73, 4.59, 9.02}, {97, 3.23, 9.46}, {121, 3.25, 9.49}, {145, 3.36, 10.91}};
+constexpr double kOffloadHeldAtStart = 2.4;  // torch reserved at a chunk's start with the wrapper kept
 }  // namespace
+
+double decodePlannerFreeGB(int width, int height, int frames) {
+  double mpx = 0.0;
+  const VramNeed n = padded(width, height, frames, mpx);
+  for (const PlannerRow& r : kPlanner)
+    if (n.modelFrames <= r.frames) return r.a + r.b * mpx;
+  return kPlanner[7].a + kPlanner[7].b * mpx;
+}
 
 VramNeed estimateVramNeedOffload(int width, int height, int frames) {
   double mpx = 0.0;
@@ -44,6 +61,8 @@ VramNeed estimateVramNeedOffload(int width, int height, int frames) {
   n.gb = kOffloadBase + kOffloadPerMpxFrame * mpx * n.modelFrames + kPerMpxAboveHD * std::max(0.0, mpx - kHDMpx) +
          kContext + kMargin;
   n.gb = std::min(n.gb, estimateVramNeed(true, width, height, frames, false).gb);
+  // The decode planner's floor dominates on small cards (12/16 GB caps: worker/CLAUDE.md 82).
+  n.gb = std::max(n.gb, decodePlannerFreeGB(width, height, frames) + kOffloadHeldAtStart + kContext);
   return n;
 }
 

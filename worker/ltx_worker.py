@@ -595,8 +595,10 @@ def classify(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, FileNotFoundError):
         return "input", str(exc)
     if isinstance(exc, ValueError) and "Cannot fit a DiffVAE decode tile" in str(exc):  # decision 72
-        return "too_large", ("frame too large for the LTX decoder: scale the clip down before the node "
-                             "and the matte up after it, or limit the region of interest with an alpha")
+        # Also a long chunk on a small GPU (82: 720p x 73 under a 12 GB cap).
+        return "too_large", ("frame or chunk too large for the LTX decoder in the free GPU memory: use a "
+                             "shorter Chunk Size, scale the clip down before the node and the matte up after "
+                             "it, or limit the region of interest with an alpha")
     first = str(exc).splitlines()[0] if str(exc) else ""
     return "internal", f"{type(exc).__name__}: {first}"
 

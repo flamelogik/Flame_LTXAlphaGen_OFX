@@ -91,8 +91,19 @@ int main() {
   check(estimateVramNeed(true, 1280, 720, 33, false).gb > 14.5, "16 GB: GPU-only 720p Quarter does not fit");
   const int s720 = autoSize(true, 1280, 720, 155, 14.5);
   std::printf("16 GB card, 720p x 155 with offload: Auto -> %d frames\n", kSizeLen[s720]);
-  check(s720 == 1, "16 GB card, 720p with offload: Half (73)");
-  check(autoSize(true, 1920, 1080, 145, 15.0) == 2, "16 GB card, HD with offload: Quarter (33)");
+  check(s720 == 2, "16 GB card, 720p with offload: Quarter (33)");
+  check(autoSize(true, 1280, 720, 155, 17.0) == 1, "720p, 17 GB available: Half (73)");
+  check(estimateVramNeedOffload(1920, 1080, 33).gb > 16.0, "HD with offload needs more than a 16 GB card");
+
+  // The decode planner's free-memory floor (bisected upstream planner) against the capped runs:
+  // 720p x 33 ran under 12 GB, 720p x 73 failed there with ~10 GB free at its start and ran under
+  // 14.5 and 16 GB; HD x 33 failed under 16 GB (nothing held yet).
+  const double p720q = decodePlannerFreeGB(1280, 720, 33), p720h = decodePlannerFreeGB(1280, 720, 73);
+  const double pHDq = decodePlannerFreeGB(1920, 1080, 33);
+  std::printf("planner floor: 720p 33 %.2f, 720p 73 %.2f, HD 33 %.2f GB\n", p720q, p720h, pHDq);
+  check(near(p720q, 9.34, 0.1) && pHDq > 16.0 && pHDq < 17.0, "planner floor matches the bisection");
+  check(p720h > 10.0 && p720h < 14.0, "720p x 73 floor between the failed and the passed cap");
+  check(decodePlannerFreeGB(1280, 720, 41) == decodePlannerFreeGB(1280, 720, 49), "between rows: the next row");
   check(autoSize(true, 1920, 1080, 145, 1000.0) == 0, "plenty of memory: Full");
   check(autoSize(true, 1920, 1080, 145, 0.5) == kChunkSizes - 1, "nothing fits: the smallest");
 

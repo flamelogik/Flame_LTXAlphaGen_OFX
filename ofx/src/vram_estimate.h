@@ -36,5 +36,7 @@ VramNeed estimateVramNeed(bool fp8, int width, int height, int framesInLargestCh
 // (resident) streaming wrapper holds only the non-block weights and the slots, so one formula
 // covers both.
 VramNeed estimateVramNeedOffload(int width, int height, int framesInLargestChunk);
+// Free GPU memory upstream's DiffVAE decode planner needs at a chunk's start, else it refuses the chunk.
+double decodePlannerFreeGB(int width, int height, int frames);
 
 }  // namespace ltxag
