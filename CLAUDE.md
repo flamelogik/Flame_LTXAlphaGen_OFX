@@ -50,7 +50,7 @@ Setup (helper/setup_helper.py): runtime, models, prompt cache → user config
 Other folders: `packaging/install.sh` (in the release tarball), `scripts/` (build, package,
 system test), `tools/` (`worker_smoke.py`, `job_real_smoke.py`, `resident_smoke.py`,
 `setup_smoke.sh`, `make_test_clip.py`, `measure_run.sh` (CLI VRAM/time runs), `nvml_probe.cpp`,
-`mac_bench.py`, `hold_ab.py` (Frame Hold A/B, 74)), `mlx/PORT_MAP.md` (the
+`mac_bench.py`, `hold_ab.py` (Frame Hold A/B, 74), `hook_probe.py` (Flame idle-event probe, 49)), `mlx/PORT_MAP.md` (the
 planned MLX port), `third_party/openfx` (OpenFX `OFX_Release_1_4_TAG`, `include/` + `Support/`
 only, BSD, `VENDORED.txt`). Plugin id `com.janklier.ltx.alphagen`, version from CMake
 `LTXAG_VERSION` (OFX version = its major.minor), grouping "LTX".
@@ -140,7 +140,7 @@ memory · 68 effective precision (fp16) · 71 processed record: pass-through or 
 Setup · 51 reuse existing downloads · 57 no bundled Python packages · 60 uv-managed Python 3.14.7
 · 66 link instead of copy · 68 fp16 probe and copy (macOS).
 
-**In `flame_hook/CLAUDE.md`:** 49 auto-refresh via a Flame Python hook · 70 mattes as shelf media (shelved).
+**In `flame_hook/CLAUDE.md`:** 49 auto-refresh via a Flame Python hook (a background thread since 2026-12-06) · 70 mattes as shelf media (shelved).
 
 ## Model and runtime facts
 
