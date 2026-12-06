@@ -4,10 +4,13 @@ Installed by copying this file to /opt/Autodesk/shared/python/ (or a $DL_PYTHON_
 Flame loads it at start-up. (macOS: that folder exists there too; that Flame loads hooks from it is
 UNVERIFIED.) It runs inside Flame's Python, so it must never raise.
 
-How it works: job.py writes ~/.cache/ltx-alphagen/run/refresh/<job>.json when a job ends. This
-hook polls that folder once a second from Flame's idle loop (flame.schedule_idle_event, the
-pattern of Autodesk's python_utilities/examples/watch_folder.py) and, on Flame's UI thread, tries
-to make Batch re-render the LTX node.
+How it works: job.py writes ~/.cache/ltx-alphagen/run/refresh/<job>.json when a job ends. A
+background thread of this hook checks that folder once a second, sleeping on an ordinary timer, so
+nothing runs on Flame's UI thread between jobs. When a marker appears, the thread hands one
+callback to Flame (flame.schedule_idle_event, verified safe from a non-main thread on Flame 2027.2
+macOS, 2026-12-06), and the callback makes Batch re-render the LTX node on the UI thread.
+Earlier versions polled from Flame's idle loop every second; on macOS each idle event can show the
+busy cursor, and a user felt a hesitation when zooming or drawing masks (report, 2026-12).
 
 Strategy (round 3, 2026-10-11): step flame.batch.current_frame to a neighbour, then back one
 second later. Flame re-renders on every frame change, and the return renders the original
@@ -28,12 +31,14 @@ import importlib.util
 import json
 import os
 import sys
+import threading
+import time
 
 # The OFX plugin folder: /usr/OFX/Plugins on Linux, /Library/OFX/Plugins on macOS.
 BUNDLE_WORKER = ("/Library/OFX/Plugins" if sys.platform == "darwin" else "/usr/OFX/Plugins") + \
     "/LTXAlphaGen.ofx.bundle/Contents/Resources/worker"
 REFRESH_DIR = os.path.expanduser("~/.cache/ltx-alphagen/run/refresh")
-POLL_SECONDS = 1
+WATCH_SECONDS = 1  # how often the background thread checks the folder
 STEP_BACK = 1  # seconds before stepping back: schedule_idle_event takes an int delay
 
 
@@ -94,13 +99,14 @@ def _refresh(marker: dict) -> None:
         log.info(f"refresh failed: {type(exc).__name__}: {exc}")
 
 
-def _poll() -> None:
+def _take_markers() -> dict | None:
+    """Consume every finished-job marker; return the newest (several jobs ending together need one refresh)."""
     try:
         names = sorted(n for n in os.listdir(REFRESH_DIR) if n.endswith(".json"))
     except OSError:
-        names = []
+        return None
     latest = None
-    for name in names:  # several jobs ending together need one refresh
+    for name in names:
         path = os.path.join(REFRESH_DIR, name)
         try:
             with open(path) as f:
@@ -109,12 +115,27 @@ def _poll() -> None:
         except (OSError, ValueError):
             continue
         log.info(f"job {latest.get('job_id')} ended ({latest.get('state')}), node {latest.get('node_id')}")
-    if latest is not None:
-        _refresh(latest)
+    return latest
+
+
+def _check() -> None:
+    """One look at the folder, on the background thread; Flame is only involved when a job has ended."""
+    latest = _take_markers()
+    if latest is None:
+        return
     try:
-        _schedule(_poll, POLL_SECONDS)
+        _schedule(lambda: _refresh(latest), 0)
     except Exception as exc:  # noqa: BLE001
-        log.info(f"could not reschedule the poll; refresh stops: {exc}")
+        log.info(f"could not hand the refresh to Flame: {type(exc).__name__}: {exc}")
+
+
+def _watch() -> None:
+    while True:
+        time.sleep(WATCH_SECONDS)
+        try:
+            _check()
+        except Exception as exc:  # noqa: BLE001 - the thread must keep running
+            log.info(f"watch error: {type(exc).__name__}: {exc}")
 
 
 def app_initialized(project_name):  # noqa: ARG001 - Flame hook signature
@@ -123,8 +144,8 @@ def app_initialized(project_name):  # noqa: ARG001 - Flame hook signature
         return
     _started = True
     try:
-        _schedule(_poll, POLL_SECONDS)
-        log.info("hook started: watching for finished jobs")
+        threading.Thread(target=_watch, name="ltxag-refresh-watch", daemon=True).start()
+        log.info("hook started: watching for finished jobs (background thread)")
     except Exception as exc:  # noqa: BLE001
         log.info(f"hook could not start: {type(exc).__name__}: {exc}")
 

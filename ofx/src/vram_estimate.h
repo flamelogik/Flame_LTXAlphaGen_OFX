@@ -30,4 +30,15 @@ struct VramNeed {
 VramNeed estimateVramNeed(bool fp8, int width, int height, int framesInLargestChunk,
                           bool residentTransformer, bool mps = false);
 
+// Weight offload (decision 82; CUDA, fp8): the transformer blocks stream through two GPU slots,
+// so the transformer's share is small and fixed; activations, the reference encode and the VAE
+// decode remain. Fitted to tools/offload_measure.sh runs (ofx/CLAUDE.md 82). The kept
+// (resident) streaming wrapper holds only the non-block weights and the slots, so one formula
+// covers both. Balanced (lowMemory false): fitted to uncapped runs, i.e. with room for large decode
+// tiles. Low Memory (true): the least a chunk ran with under torch caps (denoising; the decode tiles
+// shrink to what is left; the worker releases the wrapper for a chunk whose decode needs it), ofx/MEMORY.md.
+VramNeed estimateVramNeedOffload(int width, int height, int framesInLargestChunk, bool lowMemory = false);
+// Free GPU memory upstream's DiffVAE decode planner needs at a chunk's start, else it refuses the chunk.
+double decodePlannerFreeGB(int width, int height, int frames);
+
 }  // namespace ltxag

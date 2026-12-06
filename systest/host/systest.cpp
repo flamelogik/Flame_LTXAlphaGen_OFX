@@ -274,6 +274,9 @@ Job runJob(Instance& in, double timeout, const std::function<void(Job&)>& during
     if (during) during(j);
     sleepMs(250);
   }
+  // job.py writes the final state a moment before it clears its pending markers and exits; on a slow
+  // machine (a CI runner) the next Process would meet them and be refused (decision 78).
+  for (double w = now(); now() - w < 20 && !listDir(cacheRoot(in) + "/pending").empty();) sleepMs(100);
   sleepMs(1200);  // the plugin's watcher polls every 0.5 s
   in.pumpUi();
   return j;
@@ -367,6 +370,9 @@ struct Ctx {
   std::unique_ptr<Host> host;
   bool dev = false;     // the bundle has the Prototype page (LTXAG_DEV_BUILD)
   bool mac = false;
+  // CI sanity run (LTXAG_SYSTEST_CI=1): a GitHub runner has no GPU and little RAM, so cases that depend on
+  // what a real machine already uses are left to the maintainers' run (decision 77).
+  bool ci = std::getenv("LTXAG_SYSTEST_CI") != nullptr;
   std::string binary;   // the .ofx inside the bundle
 
   double jobTimeout() const { return opt.jobTimeout > 0 ? opt.jobTimeout : opt.tier == "full" ? 3600 : 180; }
@@ -403,7 +409,7 @@ const std::vector<std::string> kExpectedParams = {
     "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "mergeMode", "roiMargin",
     "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "simSeconds",
     "simulate", "simNeedGB", "pythonPath", "enforceGate", "autoRefresh", "useDummy", "initialized", "nodeId",
-    "refreshTick", "roiState", "version"};
+    "refreshTick", "roiState", "version", "memoryTier", "offload"};
 
 void testDescribe(Ctx& c) {
   OfxPlugin* p = c.host->plugin();
@@ -438,6 +444,19 @@ void testDescribe(Ctx& c) {
     bool slave = false;
     for (int i = 0; i < 64; ++i) slave = slave || d.props.getStr(kOfxImageEffectPropClipPreferencesSlaveParam, i) == "inputColour";
     CHECK(slave, "Input Colour is a clip preferences slave param");
+  }
+  // Decision 82: Memory Auto / Fast / Balanced / Low Memory, default Auto; Disk is not a choice. The
+  // unreleased Offload dropdown stays defined and hidden (saved setups load).
+  if (d.params.byName.count("memoryTier") && d.params.byName.count("offload")) {
+    const PropSet& mp = d.params.byName["memoryTier"]->props;
+    CHECK(mp.getStr(kOfxParamPropChoiceOption, 0) == "Auto" && mp.getStr(kOfxParamPropChoiceOption, 1) == "Fast (32 GB+)" &&
+              mp.getStr(kOfxParamPropChoiceOption, 2) == "Balanced (16-32 GB)" &&
+              mp.getStr(kOfxParamPropChoiceOption, 3) == "Low Memory (8-16 GB)" &&
+              mp.getStr(kOfxParamPropChoiceOption, 4).empty(),
+          "Memory options Auto, Fast, Balanced, Low Memory");
+    CHECK(mp.getInt(kOfxParamPropDefault) == 0, "Memory default Auto");
+    CHECK(mp.getInt(kOfxParamPropSecret) == 0, "Memory visible in dev and release builds");
+    CHECK(d.params.byName["offload"]->props.getInt(kOfxParamPropSecret) == 1, "old Offload hidden");
   }
   CHECK(d.props.getStr("OfxImageEffectPropColourManagementStyle") == "OfxImageEffectColourManagementOCIO",
         "OCIO colour management declared");
@@ -1010,8 +1029,12 @@ void testPrepWindow(Ctx& c) {
     asked |= in->messages[i].type == kOfxMessageQuestion;
     errors |= in->messages[i].type == kOfxMessageError;
   }
-  if (!asked) throw Skip("no GPU memory information on this machine: no question to cancel during");
-  CHECK(contains(shown, "# GPU memory warning: answer the question in Flame"), "the window named the question: " + shown);
+  if (!asked) {
+    // Without GPU memory information Process launched a real job: let it finish before the next test.
+    for (double w = now(); now() - w < 60 && !listDir(cacheRoot(*in) + "/pending").empty();) sleepMs(100);
+    throw Skip("no GPU memory information on this machine: no question to cancel during");
+  }
+  CHECK(contains(shown, "# Memory warning: answer the question in Flame"), "the window named the question: " + shown);
   CHECK(cancelSeen, "the window reported Cancel");
   sleepMs(1000);  // a job, had one been launched, writes its status file at once
   CHECK(jobFiles(*in) == jobsBefore, "Cancel: no job launched");
@@ -1054,6 +1077,321 @@ void testMacFp8(Ctx& c) {
   in->setInt("precision", 1);
   Job j = runJob(*in, c.jobTimeout());
   CHECK(j.state == "none" && contains(j.message, "fp8 is not available on Apple Silicon"), "fp8 refused: " + j.message);
+}
+
+// Decision 82: the diagnostic memory simulation drives preflight, Memory Auto, the Auto chunk size and
+// the tier offer, so the tiers can be tested on big machines (and here, without a GPU).
+std::string logSince(size_t& mark) {
+  const std::string log = readFile(home() + "/.cache/ltx-alphagen/logs/ltx-alphagen.log");
+  const std::string tail = mark <= log.size() ? log.substr(mark) : log;
+  mark = log.size();
+  return tail;
+}
+
+bool asked(Instance& in, size_t from, const std::string& text) {
+  for (size_t i = from; i < in.messages.size(); ++i)
+    if (in.messages[i].type == kOfxMessageQuestion && contains(in.messages[i].text, text)) return true;
+  return false;
+}
+
+// The text of an error popup (a refusal) since `from`, "" if none.
+std::string refused(Instance& in, size_t from) {
+  for (size_t i = from; i < in.messages.size(); ++i)
+    if (in.messages[i].type == kOfxMessageError) return in.messages[i].text;
+  return "";
+}
+
+// The text of the last question since `from`, "" if none.
+std::string lastQuestion(Instance& in, size_t from) {
+  std::string q;
+  for (size_t i = from; i < in.messages.size(); ++i)
+    if (in.messages[i].type == kOfxMessageQuestion) q = in.messages[i].text;
+  return q;
+}
+
+int questions(Instance& in, size_t from) {
+  int n = 0;
+  for (size_t i = from; i < in.messages.size(); ++i) n += in.messages[i].type == kOfxMessageQuestion;
+  return n;
+}
+
+bool endsWith(const std::string& s, const std::string& tail) {
+  return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+struct EnvVar {
+  std::string name;
+  EnvVar(const char* n, const char* v) : name(n) { setenv(n, v, 1); }
+  ~EnvVar() { unsetenv(name.c_str()); }
+};
+
+void testMemoryTiers(Ctx& c) {
+  if (c.ci) note("CI: the RAM and Auto-pick cases that depend on real machine usage are left to the maintainers' run");
+  c.readyConfig();
+  Scene sc{1280, 720, 40, AlphaMode::Opaque};
+  size_t mark = 0;
+  logSince(mark);
+  auto in = c.node(sc);
+  c.readyConfig(in.get());
+  in->setDouble("headroomGB", 1.0);
+  in->setInt("chunkSize", 0);  // Auto
+  in->setInt("precision", c.mac ? 0 : 1);  // fp8: what a small card gets by default (34); bf16 on a Mac
+  CHECK(in->getInt("memoryTier") == 0, "new node: Memory Auto");
+  {
+    // A big simulated card: Auto picks Fast (GPU-only), the longest chunk, no question.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "200");
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(j.state == "done", "200 GB simulated: job runs: " + j.state + " " + j.message);
+    CHECK(!asked(*in, m, ""), "200 GB simulated: no question");
+    CHECK(contains(log, "SIMULATION ACTIVE"), "the simulation is logged loudly");
+    CHECK((c.mac || contains(log, "memory auto -> Fast (32 GB+)")) && contains(log, "memory fast, offload off"),
+          "200 GB: Auto picks Fast, offload off (macOS: always Fast)");
+  }
+  if (c.mac) {
+    // The tiers are CUDA only: the param is disabled, every tier runs as Fast; the simulation still
+    // drives the preflight.
+    CHECK(!in->enabled("memoryTier"), "macOS: Memory disabled");
+    in->setInt("memoryTier", 2);
+    CHECK(in->enabled("precision"), "macOS: Precision stays enabled");
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16");
+    in->replies = {Reply::No};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(j.state == "none" && asked(*in, m, "may not fit in GPU memory"), "macOS 16 GB simulated: the warning, No");
+    const std::string q = lastQuestion(*in, m);
+    CHECK(q.rfind("This clip may not fit in GPU memory (simulated)\n\nIt needs about ", 0) == 0 &&
+              contains(q, " GB; at most ") &&
+              endsWith(q, " GB are free.\n\nStart processing anyway?\n(Yes = start. No = cancel.)"),
+          "the warning: headline (simulated), need vs free, the question last: " + q);
+    CHECK(!asked(*in, m, "With Memory"), "macOS: no tier offered");
+    CHECK(contains(log, "memory fast, offload off"), "macOS: runs as Fast");
+    in->setInt("memoryTier", 0);
+    return;
+  }
+  CHECK(in->enabled("memoryTier"), "Linux: Memory enabled");
+  {
+    // A 16 GB card with 64 GB RAM, fp8: Auto picks Balanced by itself (logged), the node stays Auto.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "64");
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(j.state == "done", "16 GB: job runs: " + j.state + " " + j.message);
+    CHECK(!asked(*in, m, ""), "16 GB, fp8: no question");
+    CHECK(contains(log, "memory auto -> Balanced (16-32 GB)") && contains(log, "offload=ram"),
+          "16 GB: Auto picks Balanced, the worker gets --offload ram");
+    CHECK(in->getInt("memoryTier") == 0 && in->enabled("precision"), "the node stays Auto, Precision enabled");
+  }
+  {
+    // The same with bf16: Balanced needs fp8, so it is offered (never silent, 34); Yes = fp8, node stays Auto.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "64");
+    in->setInt("precision", 0);
+    in->replies = {Reply::Yes};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    const std::string q = lastQuestion(*in, m);
+    CHECK(questions(*in, m) == 1 &&
+              q.rfind("This clip may not fit in Fast mode (simulated)\n\nIt needs about ", 0) == 0 &&
+              endsWith(q, " GB are free. Balanced needs less and is a bit slower.\n\nSwitch to Balanced and process?\n"
+                          "(Yes = switch and process. No = cancel.)") &&
+              !contains(q, "fp8") && !contains(q, "Auto"),
+          "bf16: Balanced offered, one question, no logic: " + q);
+    CHECK(j.state == "done" && contains(log, "offload=ram"), "Yes: the job runs with RAM offload: " + j.state);
+    CHECK(in->getInt("memoryTier") == 0 && in->getInt("precision") == 1, "Yes: node stays Auto, Precision fp8");
+  }
+  {
+    // An explicit Fast node on that card: offered; No = cancel, nothing else asked.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "64");
+    in->setInt("memoryTier", 1);
+    in->replies = {Reply::No};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    CHECK(j.state == "none" && questions(*in, m) == 1 && asked(*in, m, "Switch to Balanced and process?"),
+          "Fast node, offer, No: cancelled after one question: " + j.state);
+    CHECK(in->getInt("memoryTier") == 1, "No: the node keeps Fast");
+  }
+  {
+    // An explicit Fast node on that card: offered; Yes switches the node to Balanced (Precision fp8, disabled).
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "64");
+    in->setInt("memoryTier", 1);
+    in->replies = {Reply::Yes};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    CHECK(questions(*in, m) == 1 && asked(*in, m, "Switch to Balanced and process?\n(Yes = switch and process. No = "
+                                                  "cancel.)"),
+          "Fast node: Balanced offered, one question");
+    CHECK(j.state == "done", "Yes: the job runs: " + j.state + " " + j.message);
+    CHECK(in->getInt("memoryTier") == 2 && in->getInt("precision") == 1, "Yes: node set to Balanced, fp8");
+    CHECK(!in->enabled("precision"), "Balanced: Precision disabled");
+  }
+  {
+    // Balanced on a 16 GB machine: the pinned weights need more than the machine has: refused, no question.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "16");
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    const std::string e = refused(*in, m);
+    CHECK(j.state == "none" && !asked(*in, m, "") && contains(log, "total: refused"),
+          "16 GB RAM: refused without a question, no job");
+    CHECK(e.rfind("Not enough memory for Balanced mode (simulated)\n\nIt needs about ", 0) == 0 &&
+              endsWith(e, " GB of free RAM. This computer has 16.0 GB.\n\nTry setting Memory to Auto."),
+          "16 GB RAM, Balanced node: need vs total, then 'Try setting Memory to Auto': " + e);
+    CHECK(!contains(in->persistent, "not enough memory"), "the refusal: no footer (the popup says it)");
+  }
+  if (!c.ci) {
+    // Balanced on a 44 GB machine: the need (~42 GB) is below the total but above what is free (the rest of
+    // the system keeps its memory): refused too, no question; it says to close other applications.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "16"), r("LTXAG_SIM_RAM_GB", "44");
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    const std::string e = refused(*in, m);
+    CHECK(j.state == "none" && !asked(*in, m, "") && contains(log, "available: refused"),
+          "44 GB RAM: refused without a question, no job");
+    CHECK(contains(e, "This computer has 44.0 GB, ") &&
+              endsWith(e, " GB of it free right now.\n\nTry setting Memory to Auto."),
+          "44 GB RAM, Balanced node: free now vs total, 'Try setting Memory to Auto': " + e);
+  }
+  {
+    // Low Memory with 28 GB RAM and Disk off (the flag): no Disk; RAM needs more than the machine has: refused.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "28"), d("LTXAG_OFFLOAD_DISK", "0");
+    in->setInt("memoryTier", 3);
+    CHECK(!in->enabled("precision"), "Low Memory: Precision disabled");
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(contains(log, "memory low, offload ram") && contains(log, "disk offload off"), "flag off: Low uses RAM");
+    CHECK(!asked(*in, m, "") && contains(refused(*in, m), "Not enough memory for Low Memory mode"),
+          "flag off: refused, no question, no Disk");
+    CHECK(!contains(refused(*in, m), "Try setting Memory to Auto") && contains(refused(*in, m), "README"),
+          "explicit Low: Auto would be refused too, so the README line, not 'try Auto'");
+    CHECK(j.state == "none", "refused: no job");
+  }
+  {
+    // The same with the flag on: Low falls back to Disk, with the time warning; Yes runs it.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "32"), d("LTXAG_OFFLOAD_DISK", "1");
+    in->replies = {Reply::Yes};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(asked(*in, m, "about 40 minutes per chunk"), "flag on: Disk with the time warning");
+    const std::string q = lastQuestion(*in, m);
+    CHECK(questions(*in, m) == 1 &&
+              q == "Low Memory mode will be very slow here (simulated)\n\nThere is not enough free RAM to hold the "
+                   "model, so it is read from disk: about 40 minutes per chunk from a typical disk.\n\nStart processing "
+                   "anyway?\n(Yes = start. No = cancel.)",
+          "the Disk question, one, verbatim: " + q);
+    CHECK(j.state == "done" && contains(log, "offload=disk"), "Yes: the worker gets --offload disk: " + j.state);
+  }
+  {
+    // Disk AND a GPU that is too small even for Low Memory (4 GB card): both warnings in ONE question (user,
+    // 2026-12-05: the Flame test showed two in a row); No cancels.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "4"), r("LTXAG_SIM_RAM_GB", "32"), d("LTXAG_OFFLOAD_DISK", "1");
+    in->replies = {Reply::No};
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string q = lastQuestion(*in, m);
+    CHECK(questions(*in, m) == 1, "Disk + GPU: exactly one question: " + std::to_string(questions(*in, m)));
+    CHECK(q.rfind("Warnings before processing (simulated)\n\n- Very slow: the model is read from disk, about 40 "
+                  "minutes per chunk from a typical disk.\n- May not fit in GPU memory: needs about ", 0) == 0 &&
+              endsWith(q, " GB free.\n\nStart processing anyway?\n(Yes = start. No = cancel.)"),
+          "Disk + GPU: one line each, the question last: " + q);
+    CHECK(j.state == "none", "No: no job");
+  }
+  if (!c.ci) {
+    // Auto on a 10 GB card with 64 GB RAM: Fast and Balanced don't fit, Low Memory does.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "10"), r("LTXAG_SIM_RAM_GB", "64");
+    in->setInt("memoryTier", 0);
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string log = logSince(mark);
+    CHECK(contains(log, "memory auto -> Low Memory (8-16 GB)"), "10 GB: Auto picks Low Memory");
+    CHECK(j.state == "done" && !asked(*in, m, ""), "10 GB: runs without a question: " + j.state + " " + j.message);
+    CHECK(contains(log, "\"memory\": \"low\"") || contains(log, "memory low"), "the manifest says Low Memory");
+  }
+  {
+    // Auto on a 12 GB card in a 24 GB machine, Disk off: no tier fits; Low Memory's pinned weights need more
+    // than the machine has: refused (no Yes/No), the README pointer, nothing staged, no job.
+    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "24"), d("LTXAG_OFFLOAD_DISK", "0");
+    in->setInt("memoryTier", 0);
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string e = refused(*in, m);
+    CHECK(j.state == "none" && !asked(*in, m, ""), "24 GB RAM: no question, no job");
+    CHECK(e.rfind("Not enough memory for Low Memory mode (simulated)\n\nIt needs about ", 0) == 0 &&
+              endsWith(e, " GB of free RAM. This computer has 24.0 GB.\n\nSee \"Running with little memory\" in the "
+                          "README."),
+          "24 GB RAM, Auto node: need vs total, the README pointer: " + e);
+    CHECK(!contains(in->persistent, "not enough memory"), "24 GB RAM: no footer");
+    CHECK(stagingLeftovers().empty(), "24 GB RAM: nothing staged");
+  }
+  if (!c.ci) {
+    // Auto, 12 GB card, 40 GB machine: Low Memory (~38 GB) is below the total but above what is free (the rest
+    // of the system keeps its memory: any use above ~2 GB suffices, so this holds with or without Flame open): refused, "Close other applications and try again."
+    EnvVar v("LTXAG_SIM_VRAM_GB", "12"), r("LTXAG_SIM_RAM_GB", "40"), d("LTXAG_OFFLOAD_DISK", "0");
+    const size_t m = in->messages.size();
+    Job j = runJob(*in, c.jobTimeout());
+    const std::string e = refused(*in, m);
+    CHECK(j.state == "none" && !asked(*in, m, ""), "40 GB RAM: no question, no job");
+    CHECK(e.rfind("Not enough memory for Low Memory mode (simulated)\n\nIt needs about ", 0) == 0 &&
+              contains(e, "This computer has 40.0 GB, ") &&
+              endsWith(e, " GB of it free right now.\n\nClose other applications and try again."),
+          "40 GB RAM, Auto node: free now, close other applications: " + e);
+  }
+  {
+    // Per-run override (ofx/MEMORY.md): a saved Unload GPU off on a card where Fast fits only without the
+    // resident transformer (fp8 720p Quarter: 28.3 GB resident, 22.7 unloaded; a 28 GB card, reserve 1).
+    // The run turns Unload on, says so, writes it into the manifest; the node keeps Unload off, no question.
+    auto cfg = readConfig();
+    cfg["unload"] = "0";
+    writeConfig(cfg);
+    auto u = c.node(sc);
+    c.readyConfig(u.get());
+    CHECK(u->getInt("unloadAfterRun") == 0, "saved default: Unload GPU off");
+    u->setDouble("headroomGB", 1.0);
+    u->setInt("precision", 1);
+    u->setInt("chunkSize", 3);  // Quarter: explicit, never changed
+    EnvVar v("LTXAG_SIM_VRAM_GB", "28"), r("LTXAG_SIM_RAM_GB", "64");
+    for (int tierIdx : {1, 0}) {  // explicit Fast, then Auto
+      u->setInt("memoryTier", tierIdx);
+      const size_t m = u->messages.size();
+      Job j = runJob(*u, c.jobTimeout());
+      const std::string log = logSince(mark);
+      const std::string what = tierIdx ? "Fast node" : "Auto node";
+      CHECK(j.state == "done" && !asked(*u, m, ""), what + ": runs without a question: " + j.state + " " + j.message);
+      CHECK(contains(log, "unload forced on for this run: Fast (32 GB+) fits only without the resident transformer"),
+            what + ": the override is logged");
+      CHECK(contains(log, "memory fast, offload off, unload on") && contains(log, "unload=True"),
+            what + ": the plan and the manifest carry Unload on");
+      CHECK(tierIdx || contains(log, "memory auto -> Fast (32 GB+)"), "Auto: Fast, not an offload tier");
+      CHECK(u->getInt("unloadAfterRun") == 0 && u->getInt("chunkSize") == 3 && u->getInt("precision") == 1,
+            what + ": the node keeps Unload off, Quarter, fp8");
+    }
+    CHECK(readConfig().at("unload") == "0", "the saved default is untouched");
+    cfg = readConfig();
+    cfg.erase("unload");
+    writeConfig(cfg);
+  }
+  // Save Default stores the tier; a new node takes it.
+  in->setInt("memoryTier", 2);
+  in->press("saveAsDefault");
+  CHECK(readConfig().count("memory") && readConfig().at("memory") == "balanced", "config memory=balanced");
+  auto b = c.host->createInstance(sc.w, sc.h, sc.n, sc.source());
+  CHECK(b->getInt("memoryTier") == 2, "a new node takes the saved Memory");
+  auto cfg = readConfig();
+  cfg.erase("memory");
+  writeConfig(cfg);
+  // A setup saved with the unreleased Offload dropdown: RAM and Disk load as Balanced (once).
+  for (int legacy : {1, 2}) {
+    c.host->savedValues = {{"initialized", 1}, {"offload", legacy}};
+    auto old = c.host->createInstance(sc.w, sc.h, sc.n, sc.source());
+    c.host->savedValues.clear();
+    CHECK(old->getInt("memoryTier") == 2 && old->getInt("offload") == 0,
+          "old Offload " + std::to_string(legacy) + " -> Balanced, old param reset");
+  }
 }
 
 void testCollectLogs(Ctx& c) {
@@ -1245,7 +1583,7 @@ int main(int argc, char** argv) {
       {"auto_hold", testAutoHold},    {"source_changed", testSourceChanged},
       {"roi", testRoi},               {"cancel", testCancel},            {"failures", testFailures},
       {"too_large", testTooLarge},    {"memory_warning", testMemoryWarning}, {"prep_window", testPrepWindow},
-      {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8},
+      {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8}, {"memory_tiers", testMemoryTiers},
       {"collect_logs", testCollectLogs}};
   const std::vector<Test> full = {
       {"describe", testDescribe}, {"release_gate", testFullGate}, {"real_matte", testRealMatte},

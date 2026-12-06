@@ -8,6 +8,7 @@ runs the worker exactly as job.py would, then checks the mattes: right count and
 the disc, low outside. Saves the middle frame as <staging>/ltxag_smoke_matte.png for a visual check
 and chunk 0's mattes as <staging>/ltxag_smoke_matte.npy (float16) for comparing runs. Exit 0 = pass.
 CHUNKS like "0:65" (default: one chunk of all frames).
+$WORKER_EXTRA adds worker arguments; $SMOKE_KEEP=<prefix> also saves chunk i's mattes as <prefix>.<i>.npy.
 """
 
 from __future__ import annotations
@@ -100,6 +101,8 @@ def main() -> int:
         if not (inside > 0.8 and outside < 0.1):
             print(f"FAIL: chunk {i} matte does not separate the subject")
             ok = False
+        if os.environ.get("SMOKE_KEEP"):  # every chunk's mattes, for comparing runs (offload_measure.sh)
+            np.save(f"{os.environ['SMOKE_KEEP']}.{i}.npy", mat.astype(np.float16))
         if i == 0:
             np.save(os.path.join(STAGE, "ltxag_smoke_matte.npy"), mat.astype(np.float16))
             try:

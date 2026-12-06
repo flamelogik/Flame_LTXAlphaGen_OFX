@@ -27,7 +27,9 @@ jobs:
     name: linux (Rocky 9)
     runs-on: ubuntu-24.04
     # Rocky 9 = glibc 2.34 and GCC 11, what Flame loads (CLAUDE.md "Building").
-    container: rockylinux/rockylinux:9
+    container:
+      image: rockylinux/rockylinux:9
+      options: --shm-size=2g  # the fast tier stages HD clips in /dev/shm (Docker's default is 64 MB)
     steps:
       - name: Check the inputs
         shell: bash
@@ -51,6 +53,8 @@ jobs:
 
       - name: Smoke test (system test fast tier, dev build, dummy worker)
         shell: bash
+        env:
+          LTXAG_SYSTEST_CI: "1"  # no GPU, little RAM: sanity only; the maintainers run the rest
         run: scripts/maintainer_test.sh --dev --work "$RUNNER_TEMP/systest" --out "$RUNNER_TEMP"
 
       # Same package, named so it cannot be mistaken for the release of the same version.

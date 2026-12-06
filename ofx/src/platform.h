@@ -25,6 +25,15 @@ struct VramInfo {
 };
 VramInfo queryVram();
 
+// Host memory (decision 82: pinned offload weights cannot be swapped). Linux: MemAvailable and
+// MemTotal from /proc/meminfo; macOS: ok = false (offload is CUDA only).
+struct HostRam {
+  bool ok = false;
+  double availableGB = 0.0;
+  double totalGB = 0.0;
+};
+HostRam queryHostRam();
+
 struct GpuProcess {
   unsigned pid = 0;
   double usedGB = 0.0;  // < 0: the driver did not report it

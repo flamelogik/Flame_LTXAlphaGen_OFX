@@ -8,11 +8,12 @@ Three modes:
       stdout lines as in dummy_worker.py: info / progress / chunk_done / done / error
   serve (resident worker, decisions 11/19/33):
       --serve SOCKET --model-dir M --embeddings E --precision P [--flame-pid N]
-      [--idle-timeout S]
+      [--idle-timeout S] [--offload off|ram|disk] [--sim-vram-gb G]
       Loads the model once, then serves jobs over a Unix socket. Each connection sends one
       JSON request line {"in", "chunks", "out_prefix", "colour", "colour_tag", "ocio_config", "precision",
-      "model_dir", "unload", "seed", "holds"} and receives the same stdout-style lines back. A request
-      whose precision/model_dir differ gets "restart" and the server exits, so the client
+      "model_dir", "unload", "seed", "holds", "offload", "sim_vram_gb"} and receives the same stdout-style
+      lines back. A request whose precision/model_dir/offload/sim_vram_gb differ gets "restart" and the
+      server exits, so the client
       starts a matching one. The server exits after a job with "unload": true, after
       --idle-timeout seconds without jobs (default 300; $LTXAG_IDLE_TIMEOUT overrides), or
       when --flame-pid dies. SOCKET.json holds {pid, precision, model_dir, state, vram_gb}.
@@ -72,7 +73,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np  # noqa: E402
 
-from ltxag_worker import colour, fp16, padding, transport  # noqa: E402
+from ltxag_worker import colour, fp16, oslayer, padding, transport  # noqa: E402
 from ltxag_worker.log import Logger  # noqa: E402
 
 MEMORY_REF = "mem://ltxag-reference"
@@ -83,10 +84,46 @@ IDLE_TIMEOUT_DEFAULT = 300.0  # decision 33
 log = Logger("worker")
 
 
-class Accel:
-    """The GPU this worker runs on: CUDA (Linux) or MPS (macOS, decision 65). Memory in GB."""
+OFFLOAD_MODES = ("off", "ram", "disk")  # decision 82: upstream OffloadMode NONE / CPU / DISK
+# Upstream's DiffVAE decode planner refusing a chunk (diffusion_tiling.py:402, decision 72/82).
+NO_DECODE_TILE = "Cannot fit a DiffVAE decode tile"
+# GPU memory the kept streaming wrapper holds (torch reserved at a chunk's start, RAM offload, fp8: HD 2.4,
+# 720p 2.0 GB; worker/MEMORY.md), used to predict a chunk's decode room before the wrapper exists.
+WRAPPER_GB_DEFAULT = 2.4
 
-    def __init__(self, torch) -> None:  # noqa: ANN001 - the torch module
+
+def sim_vram_from_env() -> float:
+    """Decision 82 diagnostics: $LTXAG_SIM_VRAM_GB caps the GPU memory this worker may use."""
+    try:
+        return max(0.0, float(os.environ.get("LTXAG_SIM_VRAM_GB", "0") or 0))
+    except ValueError:
+        return 0.0
+
+
+def host_rss_gb() -> float:
+    """Private host memory this process holds now (Linux RssAnon: pinned offload buffers included,
+    the model file's mmapped pages not: those are page cache). Elsewhere the peak RSS."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) / 2**20
+    except OSError:
+        pass
+    import resource
+
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30  # bytes on macOS
+
+
+class Accel:
+    """The GPU this worker runs on: CUDA (Linux) or MPS (macOS, decision 65). Memory in GB.
+
+    sim_vram_gb > 0 (decision 82, CUDA only): torch's allocator is capped with
+    set_per_process_memory_fraction (torch/cuda/memory.py:173) and "free" reports what is left
+    of the cap, so a big card behaves like a small one. Not covered: the CUDA context and other
+    non-torch allocations (outside the cap), and other processes' use of the real card."""
+
+    def __init__(self, torch, sim_vram_gb: float = 0.0) -> None:  # noqa: ANN001 - the torch module
         self.torch = torch
         if torch.cuda.is_available():
             self.kind = "cuda"
@@ -96,11 +133,18 @@ class Accel:
             raise RuntimeError("no CUDA or MPS GPU is available to the worker")
         self.device = torch.device(self.kind)
         self.peak = [0.0, 0.0]  # MPS only: sampled allocated, reserved
+        self.sim_vram_gb = 0.0
+        if sim_vram_gb > 0 and self.kind == "cuda":
+            total = torch.cuda.get_device_properties(0).total_memory / 2**30
+            self.sim_vram_gb = min(sim_vram_gb, total)
+            torch.cuda.set_per_process_memory_fraction(float(self.sim_vram_gb / total), 0)
 
     def describe(self) -> str:
         t = self.torch
         if self.kind == "cuda":
-            return f"torch {t.__version__} cuda {t.version.cuda} gpu {t.cuda.get_device_name(0)}"
+            sim = (f"; SIMULATED VRAM CAP {self.sim_vram_gb:.1f} GB (diagnostic, decision 82)"
+                   if self.sim_vram_gb else "")
+            return f"torch {t.__version__} cuda {t.version.cuda} gpu {t.cuda.get_device_name(0)}{sim}"
         return f"torch {t.__version__} mps, recommended working set {t.mps.recommended_max_memory() / 2**30:.1f} GB"
 
     def empty_cache(self) -> None:
@@ -117,7 +161,10 @@ class Accel:
     def free_gb(self) -> float:
         t = self.torch
         if self.kind == "cuda":
-            return t.cuda.mem_get_info()[0] / 2**30
+            free = t.cuda.mem_get_info()[0] / 2**30
+            if self.sim_vram_gb:
+                free = min(free, self.sim_vram_gb - t.cuda.memory_reserved() / 2**30)
+            return free
         return (t.mps.recommended_max_memory() - t.mps.driver_allocated_memory()) / 2**30
 
     def sample(self) -> float:
@@ -138,6 +185,21 @@ class Accel:
             return t.cuda.max_memory_allocated() / 2**30, t.cuda.max_memory_reserved() / 2**30
         self.sample()
         return self.peak[0], self.peak[1]
+
+
+def offload_for(kind: str, precision: str, offload: str, emit) -> str:  # noqa: ANN001
+    """Decision 82: the offload mode this engine runs. CUDA only (macOS ignores it, as the plugin
+    does); fp8 only (the plugin forces fp8; anything else is refused, decision 34)."""
+    if offload not in OFFLOAD_MODES:
+        raise ValueError(f"unknown offload mode {offload!r} (expected one of {', '.join(OFFLOAD_MODES)})")
+    if offload == "off":
+        return offload
+    if kind != "cuda":
+        emit("info", f"offload {offload} ignored: weight offload is CUDA only")
+        return "off"
+    if precision != "fp8":
+        raise ValueError(f"offload {offload} needs precision fp8, got {precision}")
+    return offload
 
 
 class Cancelled(Exception):
@@ -295,18 +357,23 @@ class Engine:
     """The loaded pipeline. One per process; serves any number of jobs."""
 
     def __init__(self, model_dir: str, embeddings: str, precision: str, emit, keep_transformer: bool = True,
-                 frames_on_gpu: bool = False):
+                 frames_on_gpu: bool = False, offload: str = "off", sim_vram_gb: float = 0.0,
+                 native_decode_plan: bool = False):
         import torch
 
         import ltx_pipelines.ic_lora as ic_lora
         from ltx_core.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraPathStrengthAndSDOps
         from ltx_pipelines.utils.model_paths import ModelPaths
         from ltx_pipelines.utils.quantization_factory import QuantizationKind
+        from ltx_pipelines.utils.types import OffloadMode
 
         self.torch = torch
-        self.accel = Accel(torch)
+        self.accel = Accel(torch, sim_vram_gb)
         self.model_dir, self.precision = model_dir, precision
+        offload = offload_for(self.accel.kind, precision, offload, emit)
+        self.offload = offload
         self.frames_on_gpu = frames_on_gpu  # A/B only: the pre-2026-10-11 behaviour
+        self.native_decode_plan = native_decode_plan  # A/B only: skip the default decode plan (82)
         self.fp16 = precision == "fp16"  # decision 68
         t0 = time.time()
         emit("info", self.accel.describe())
@@ -333,7 +400,10 @@ class Engine:
                 video_vae_path=paths["video_vae"], audio_vae_path=paths["audio_vae"]),
             spatial_upsampler_path=paths["upsampler"],
             loras=[LoraPathStrengthAndSDOps(paths["lora"], 1.0, LTXV_LORA_COMFY_RENAMING_MAP)],
-            quantization=quant)
+            quantization=quant,
+            # Decision 82: transformer blocks streamed through 2 GPU slots from pinned RAM (CPU) or
+            # from the file (DISK); ic_lora.py:305 -> DiffusionStage.from_checkpoint (blocks.py:314).
+            offload_mode={"off": OffloadMode.NONE, "ram": OffloadMode.CPU, "disk": OffloadMode.DISK}[offload])
         if self.fp16:
             self.pipeline.dtype = torch.float16  # latents, noise and reference frames (ic_lora.py:312)
             self.pipeline._diffusion_stage._dtype = torch.float16  # the denoising state (blocks.py:565)
@@ -350,6 +420,9 @@ class Engine:
         self._on_step = lambda k, n: None
         self._install_step_hook()  # injection 5
         self._transformer, self._transformer_key = None, None
+        # Decision 82: with offload the kept streaming wrapper is released for a chunk whose decode would
+        # not fit next to it (release_for_chunk); that chunk then runs upstream's build/teardown.
+        self._release_chunk, self._wrapper_gb, self._keeps = False, WRAPPER_GB_DEFAULT, keep_transformer
         if keep_transformer:  # injection 3
             # Class-level, keyed by checkpoint + LoRA set: ICLoraPipeline builds its base stage
             # with loras=() and applies the IC-LoRA through stage.with_loras(), which copy.copy()s
@@ -361,22 +434,37 @@ class Engine:
             engine = self
 
             def resident_ctx(stage, **kwargs):
-                if stage._is_streaming:
+                if stage._is_streaming and engine._release_chunk:
+                    # Upstream's own context: built here, torn down right after the denoising loop
+                    # (blocks.py:554 -> 508-510 -> 502-506 -> _streaming_model 200-220), so the decode
+                    # gets the wrapper's memory. Re-pins the weights from the file (page cache).
+                    engine.drop_transformer()
                     return original_ctx(stage, **kwargs)
                 builder = stage._transformer_builder
-                key = (str(builder.checkpoint), tuple((str(l.path), float(l.strength)) for l in builder.loras))
+                key = (str(builder.checkpoint), tuple((str(l.path), float(l.strength)) for l in builder.loras),
+                       stage._is_streaming)
                 if engine._transformer_key != key:
                     engine.drop_transformer()
                     t1 = time.time()
-                    engine._transformer = stage._build_transformer(**kwargs)
+                    if stage._is_streaming:
+                        # Decision 82: the streaming wrapper (pinned blocks / disk reader, 2 GPU
+                        # slots, non-block weights on the GPU) as _streaming_model builds it
+                        # (blocks.py:201-225), but kept: no ~40 GB re-read per chunk.
+                        before = engine.accel.reserved_gb()
+                        wrapper = stage._prepared_builder().build(device=stage._device, dtype=stage._dtype)
+                        engine._transformer = blocks.X0Model(wrapper).eval()
+                        engine._wrapper_gb = max(0.5, engine.accel.reserved_gb() - before)
+                    else:
+                        engine._transformer = stage._build_transformer(**kwargs)
                     engine._transformer_key = key
-                    emit("info", f"transformer built in {time.time() - t1:.1f} s with "
-                                 f"{len(key[1])} LoRA(s); kept resident")
+                    emit("info", f"transformer built in {time.time() - t1:.1f} s with {len(key[1])} LoRA(s); "
+                                 f"kept resident{f' (offload {engine.offload})' if stage._is_streaming else ''}; "
+                                 f"host RSS {host_rss_gb():.1f} GB")
                 return contextlib.nullcontext(engine._transformer)
 
             blocks.DiffusionStage._transformer_ctx = resident_ctx
         self.accel.empty_cache()
-        emit("info", f"engine ready in {time.time() - t0:.1f} s (precision {precision}, "
+        emit("info", f"engine ready in {time.time() - t0:.1f} s (precision {precision}, offload {offload}, "
                      f"transformer {'resident' if keep_transformer else 'rebuilt per chunk'})")
 
     def _install_step_hook(self) -> None:
@@ -394,6 +482,10 @@ class Engine:
 
     def drop_transformer(self) -> None:
         """Free the resident transformer (after an OOM, so the next job starts clean)."""
+        wrapper = getattr(self._transformer, "velocity_model", None)
+        if hasattr(wrapper, "teardown"):  # streaming (82): hooks, disk reader thread, pinned buffers
+            wrapper.teardown()
+            wrapper.dispose()
         self._transformer, self._transformer_key = None, None
         self.accel.empty_cache()
 
@@ -423,6 +515,74 @@ class Engine:
 
     def vram_gb(self) -> float:
         return self.accel.reserved_gb()
+
+    def release_for_chunk(self, wp: int, hp: int, frames: int) -> bool:
+        """Decision 82: whether this chunk must run without the kept streaming wrapper. The wrapper stays
+        on the GPU through the decode, so the decode planner must find a tile in what is free next to it:
+        asked of the planner itself (native size, the fallback plan) with the free budget as upstream
+        measures it (devices.py:134 activation_budget_bytes), minus the wrapper if it isn't built yet."""
+        if not self._keeps or self.offload == "off" or self.accel.kind != "cuda":
+            return False
+        from ltx_core.devices import activation_budget_bytes
+
+        free = activation_budget_bytes(self.pipeline.device)
+        if self._transformer is None:
+            free -= int(self._wrapper_gb * 2**30)
+        try:
+            self.native_decode_tiling(wp, hp, frames, free_bytes=max(0, free))
+            return False
+        except ValueError as exc:
+            if NO_DECODE_TILE not in str(exc):
+                raise
+            return True
+
+    def stream(self, request: dict, wp: int, hp: int, frames: int, label: str, emit):  # noqa: ANN201
+        """stream_chunks with upstream's default decode plan; only if that finds no tile, again with
+        the tiles planned for the native size (decision 82). The refusal comes from the planner in
+        stream_chunks' set-up (ic_lora.py:486, run eagerly by stream_chunks before its denoise and decode
+        generators: ic_lora.py:700 _prepare_run, then the lazy 738 generate_uniform_chunks, 791 decoded, 807),
+        so a retry loses no work. Refused even natively while the offload wrapper is held: release it
+        and try once more (the safety net behind release_for_chunk)."""
+        try:
+            return self._stream_planned(request, wp, hp, frames, label, emit)
+        except ValueError as exc:
+            if NO_DECODE_TILE not in str(exc) or self._transformer is None or self.offload == "off":
+                raise
+        emit("info", f"{label}: no decode tile next to the kept offload wrapper; released for this chunk")
+        self.drop_transformer()
+        self._release_chunk = True
+        return self._stream_planned(request, wp, hp, frames, label, emit)
+
+    def _stream_planned(self, request: dict, wp: int, hp: int, frames: int, label: str, emit):  # noqa: ANN202
+        try:
+            if self.native_decode_plan:
+                raise ValueError(NO_DECODE_TILE + " (A/B: --native-decode-plan)")
+            decoded, _, _ = self.pipeline.stream_chunks(**request)
+            return decoded
+        except ValueError as exc:
+            if NO_DECODE_TILE not in str(exc):
+                raise
+        tiling = self.native_decode_tiling(wp, hp, frames)  # its own refusal = too_large
+        emit("info", f"{label}: decode tiles planned for the native {wp}x{hp} (no tile fitted the default plan): "
+                     f"{tiling.frames.tile_size}f x {tiling.height.tile_size}x{tiling.width.tile_size}, "
+                     f"free {self.accel.free_gb():.1f} GB")
+        decoded, _, _ = self.pipeline.stream_chunks(**request, tiling_config=tiling)
+        return decoded
+
+    def native_decode_tiling(self, wp: int, hp: int, frames: int, free_bytes=None):  # noqa: ANN001, ANN201
+        """Decision 82: DiffVAE decode tiles planned for the size the decoder really produces.
+        The worker requests 2x width/height (stage 1 native), and upstream plans the decode for that
+        request (ic_lora.py:486 ensure_tiling_config -> helpers.py:150 tiling_config_for_vae), budgeting
+        4x the stage-4 features and accumulator: HD x 33 wants 16.8 GB free instead of 6.6. Used only
+        when that default plan finds no tile, so every run that fitted before is unchanged. A concrete
+        TileSizeConfig passes stream_chunks' tiling_config (ic_lora.py:682; validated against the VAE
+        grid only, helpers.py:228, tiling.py:846), same arguments as upstream's own call."""
+        from ltx_pipelines.utils.helpers import tiling_config_for_vae
+
+        dec = self.pipeline.video_decoder
+        return tiling_config_for_vae(dec.checkpoint_path, height=hp, width=wp, num_frames=frames,
+                                     diffvae_optimization=dec.diffvae_optimization, device=self.pipeline.device,
+                                     free_bytes=free_bytes)
 
     def run(self, inp: str, chunks, out_prefix: str, conv: colour.Converter, emit, seed: int = SEED_DEFAULT,
             holds=None):
@@ -482,10 +642,15 @@ class Engine:
             with torch.inference_mode():
                 # stream_chunks, not __call__: __call__'s pipeline_output_from_chunks insists on audio,
                 # and audio decoding is disabled (injection 4).
-                decoded, _, _ = self.pipeline.stream_chunks(
-                    prompt="", seed=seed, height=hp * 2, width=wp * 2, num_frames=np_, frame_rate=FRAME_RATE,
-                    images=[], video_conditioning=[(MEMORY_REF, 1.0)], skip_stage_2=True,
-                    vae_dtype=torch.bfloat16 if self.fp16 else None)
+                request = dict(prompt="", seed=seed, height=hp * 2, width=wp * 2, num_frames=np_,
+                               frame_rate=FRAME_RATE, images=[], video_conditioning=[(MEMORY_REF, 1.0)],
+                               skip_stage_2=True, vae_dtype=torch.bfloat16 if self.fp16 else None)
+                self._release_chunk = self.release_for_chunk(wp, hp, np_)
+                if self._release_chunk:
+                    emit("info", f"{label}: decode needs the offload wrapper's GPU memory: rebuilt for this chunk "
+                                 f"({'held' if self._transformer is not None else 'not built yet'}, "
+                                 f"~{self._wrapper_gb:.1f} GB)")
+                decoded = self.stream(request, wp, hp, np_, label, emit)
                 video = torch.cat([c.video.to("cpu") for c in decoded], dim=0)  # (F,H,W,C) bf16 in [0,1]
             MemoryFrameSource.frames = None
             v = video.float()
@@ -502,7 +667,7 @@ class Engine:
             emit("info", f"{label}: done in {time.time() - t0:.1f} s, allocated at start {alloc_start:.1f} GB, "
                          f"peak allocated {peak_a:.1f} GB, peak reserved {peak_r:.1f} GB, allocated now "
                          f"{accel.allocated_gb():.1f} GB, reserved now {self.vram_gb():.1f} GB, "
-                         f"lowest free {min_free[0]:.1f} GB")
+                         f"lowest free {min_free[0]:.1f} GB, host RSS {host_rss_gb():.1f} GB")
             emit("chunk_done", i)
 
 
@@ -520,9 +685,11 @@ def classify(exc: BaseException) -> tuple[str, str]:
         return "oom", f"out of GPU memory: {str(exc).splitlines()[0]}"
     if isinstance(exc, FileNotFoundError):
         return "input", str(exc)
-    if isinstance(exc, ValueError) and "Cannot fit a DiffVAE decode tile" in str(exc):  # decision 72
-        return "too_large", ("frame too large for the LTX decoder: scale the clip down before the node "
-                             "and the matte up after it, or limit the region of interest with an alpha")
+    if isinstance(exc, ValueError) and NO_DECODE_TILE in str(exc):  # decision 72
+        # Also a long chunk on a small GPU (82: 720p x 73 under a 12 GB cap).
+        return "too_large", ("frame or chunk too large for the LTX decoder in the free GPU memory: use a "
+                             "shorter Chunk Size, scale the clip down before the node and the matte up after "
+                             "it, or limit the region of interest with an alpha")
     first = str(exc).splitlines()[0] if str(exc) else ""
     return "internal", f"{type(exc).__name__}: {first}"
 
@@ -539,7 +706,8 @@ def one_shot(a) -> int:  # noqa: ANN001
     try:
         conv = colour.Converter(a.colour, a.ocio_config, a.colour_tag)
         engine = Engine(a.model_dir, a.embeddings, a.precision, emit, keep_transformer=not a.rebuild_transformer,
-                        frames_on_gpu=a.frames_on_gpu)
+                        frames_on_gpu=a.frames_on_gpu, offload=a.offload, sim_vram_gb=a.sim_vram_gb,
+                        native_decode_plan=a.native_decode_plan)
         engine.run(a.inp, [tuple(int(v) for v in c.split(":")) for c in a.chunks.split(",")],
                    a.out_prefix, conv, emit, a.seed,
                    [int(k) for k in a.holds.split(",")] if a.holds else [a.hold] * len(a.chunks.split(",")))
@@ -554,6 +722,17 @@ def one_shot(a) -> int:  # noqa: ANN001
 
 
 # --------------------------------------------------------------------------- serve mode
+def request_matches(req: dict, a) -> bool:  # noqa: ANN001 - the server's argparse namespace
+    """A request the loaded engine can serve; else the server restarts. Offload and the
+    simulated VRAM cap (82) load differently, like precision; so does rebuilding the transformer per
+    chunk (job.py rebuild_transformer: GPU-only with Unload on, also when the plugin turned Unload on for
+    one run; an older client sends no rebuild_transformer: any server)."""
+    return (req.get("precision") == a.precision and req.get("model_dir") == a.model_dir
+            and req.get("offload", "off") == a.offload
+            and float(req.get("sim_vram_gb", 0.0) or 0.0) == float(a.sim_vram_gb)
+            and bool(req.get("rebuild_transformer", a.rebuild_transformer)) == bool(a.rebuild_transformer))
+
+
 class Server:
     def __init__(self, a) -> None:  # noqa: ANN001
         self.a = a
@@ -563,8 +742,10 @@ class Server:
 
     def write_info(self, state: str, message: str = "") -> None:
         info = {"pid": os.getpid(), "precision": self.a.precision, "model_dir": self.a.model_dir,
+                "offload": self.a.offload, "sim_vram_gb": self.a.sim_vram_gb,
                 "state": state, "message": message, "time": time.time(),
-                "vram_gb": round(self.engine.vram_gb(), 2) if self.engine else 0.0}
+                "vram_gb": round(self.engine.vram_gb(), 2) if self.engine else 0.0,
+                "rss_gb": round(host_rss_gb(), 2)}  # the plugin's RAM preflight counts it as available (82)
         tmp = f"{self.info_path}.tmp{os.getpid()}"
         with open(tmp, "w") as f:
             json.dump(info, f)
@@ -584,14 +765,16 @@ class Server:
 
     def serve(self) -> int:
         os.makedirs(os.path.dirname(self.sock_path), exist_ok=True)
-        log.info(f"server starting: precision={self.a.precision} model_dir={self.a.model_dir} "
+        log.info(f"server starting: precision={self.a.precision} offload={self.a.offload} "
+                 f"sim_vram_gb={self.a.sim_vram_gb} model_dir={self.a.model_dir} "
                  f"idle_timeout={self.idle:.0f}s flame_pid={self.a.flame_pid}")
         self.write_info("loading")
         try:
             self.engine = Engine(self.a.model_dir, self.a.embeddings, self.a.precision,
                                  lambda *p: log.info(" ".join(str(x) for x in p)),
                                  keep_transformer=not self.a.rebuild_transformer,
-                                 frames_on_gpu=self.a.frames_on_gpu)
+                                 frames_on_gpu=self.a.frames_on_gpu, offload=self.a.offload,
+                                 sim_vram_gb=self.a.sim_vram_gb, native_decode_plan=self.a.native_decode_plan)
         except Exception as exc:  # noqa: BLE001
             kind, msg = classify(exc)
             log.error(f"server failed to load: {kind} {msg}\n{traceback.format_exc()}")
@@ -630,13 +813,35 @@ class Server:
                     break
         finally:
             srv.close()
-            for p in (self.sock_path, self.info_path):
-                try:
-                    os.unlink(p)
-                except FileNotFoundError:
-                    pass
+            # "exiting" until the memory is released: a job starting now waits for this pid (job.py
+            # _ensure_server) instead of loading next to it. The info file goes last.
+            self.write_info("exiting", reason)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.sock_path)
             log.info(f"server exiting: {reason}")
+            self.release()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.info_path)
         return 0
+
+    def release(self) -> None:
+        """Free the engine's GPU and pinned host memory before the process ends (streaming wrapper:
+        teardown + dispose; then the pipeline), so it is not left to interpreter shutdown."""
+        engine, self.engine = self.engine, None
+        if engine is None:
+            return
+        t0 = time.time()
+        with contextlib.suppress(Exception):
+            engine.drop_transformer()
+        accel = engine.accel
+        del engine
+        import gc
+
+        gc.collect()
+        with contextlib.suppress(Exception):
+            accel.empty_cache()
+        with contextlib.suppress(Exception):
+            log.info(f"engine released in {time.time() - t0:.1f} s, reserved now {accel.reserved_gb():.1f} GB")
 
     def handle(self, conn: socket.socket) -> str:
         conn.settimeout(None)
@@ -656,8 +861,9 @@ class Server:
         if req.get("ping"):
             emit("pong", self.a.precision, self.a.model_dir)
             return "ok"
-        if req.get("precision") != self.a.precision or req.get("model_dir") != self.a.model_dir:
-            log.info(f"request needs precision={req.get('precision')} model_dir={req.get('model_dir')}; restarting")
+        if not request_matches(req, self.a):
+            log.info(f"request needs precision={req.get('precision')} offload={req.get('offload', 'off')} "
+                     f"sim_vram_gb={req.get('sim_vram_gb', 0.0)} model_dir={req.get('model_dir')}; restarting")
             emit("restart")
             return "restart"
         self.write_info("busy")
@@ -705,6 +911,9 @@ def main() -> int:
         print(f"fp16 copy written in {time.time() - t0:.0f} s; {zeros} of {nonzero} nonzero weights "
               f"became 0 ({100.0 * zeros / max(1, nonzero):.5f} %)", flush=True)
         return 0
+    oom = oslayer.prefer_oom_kill()  # ofx/MEMORY.md: Flame must outlive the worker when memory runs out
+    if oom:
+        log.info(oom)
     if "--build-embeddings" in sys.argv:
         bp = argparse.ArgumentParser()
         bp.add_argument("--build-embeddings", required=True)
@@ -727,14 +936,21 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=SEED_DEFAULT)
     ap.add_argument("--hold", type=int, default=1, choices=[1, 2, 4, 8], help="Frame Hold for every chunk (74)")
     ap.add_argument("--holds", default=None, help="Frame Hold per chunk, e.g. 1,4,1 (75)")
+    ap.add_argument("--offload", default="off", choices=list(OFFLOAD_MODES), help="weight offload (82, CUDA, fp8)")
+    ap.add_argument("--sim-vram-gb", type=float, default=None,
+                    help="diagnostic: cap GPU memory at this many GB (82; default $LTXAG_SIM_VRAM_GB)")
     ap.add_argument("--flame-pid", type=int, default=0)
     ap.add_argument("--idle-timeout", type=float, default=IDLE_TIMEOUT_DEFAULT)
     ap.add_argument("--rebuild-transformer", action="store_true", help="A/B: upstream behaviour, rebuild per chunk")
     ap.add_argument("--frames-on-gpu", action="store_true", help="A/B: whole chunk on the GPU (pre-2026-10-11)")
+    ap.add_argument("--native-decode-plan", action="store_true",
+                    help="A/B: always plan the decode tiles for the native size (82; default: only if no tile fits)")
     ap.add_argument("--profile", action="store_true", help="timestamped LTX library logging to stdout")
     ap.add_argument("--seconds", default=None, help="ignored (dummy worker option)")
     ap.add_argument("--simulate", default="none", help="ignored (dummy worker option)")
     a = ap.parse_args()
+    if a.sim_vram_gb is None:
+        a.sim_vram_gb = sim_vram_from_env()
     if a.profile:
         import logging
 
