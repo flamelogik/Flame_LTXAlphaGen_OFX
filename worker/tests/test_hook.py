@@ -69,15 +69,37 @@ class HookTest(unittest.TestCase):
     def test_steps_to_a_neighbour_and_back(self):
         flame = FakeFlame(frame=12)
         hook = self.load(flame)
-        hook.app_initialized("project")
         self.marker(hook, "j1")
         self.marker(hook, "j2")  # two jobs ending together: one refresh
-        flame.run_idle()  # the poll: consumes both markers, steps the frame, schedules the return
-        self.assertEqual(flame.frames, [11])
+        hook._check()  # the background thread: consumes both markers, hands one refresh to Flame
         self.assertEqual(os.listdir(hook.REFRESH_DIR), [])
-        flame.run_idle()  # the step back (and the next poll)
+        self.assertEqual(len(flame.queue), 1)
+        flame.run_idle()  # the refresh on the UI thread: steps the frame, schedules the return
+        self.assertEqual(flame.frames, [11])
+        flame.run_idle()  # the step back
         self.assertEqual(flame.frames, [11, 12])
         self.assertEqual(flame.batch.current_frame.value, 12)
+        self.assertEqual(flame.queue, [])
+
+    def test_nothing_reaches_flame_between_jobs(self):
+        flame = FakeFlame(frame=12)
+        hook = self.load(flame)
+        with mock.patch.object(hook.threading, "Thread") as thread:
+            hook.app_initialized("project")
+            hook.app_initialized("project")  # Flame may call it again: one thread
+        thread.assert_called_once()
+        self.assertTrue(thread.call_args.kwargs["daemon"])
+        for _ in range(3):
+            hook._check()
+        self.assertEqual(flame.queue, [])  # no idle events while no job has ended
+        self.assertEqual(flame.frames, [])
+
+    def test_refresh_lost_not_fatal_if_scheduling_fails(self):
+        flame = FakeFlame(frame=12, schedule_ok=False)
+        hook = self.load(flame)
+        self.marker(hook, "j1")
+        hook._check()  # logged, no exception: the thread keeps running
+        self.assertEqual(flame.frames, [])
 
     def test_first_frame_steps_forward(self):
         flame = FakeFlame(frame=1)

@@ -66,7 +66,9 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
     (video-only, `chunks/operators.py:285`);
   - **55:** with Unload off, **class-level** `DiffusionStage._transformer_ctx` → build once, keyed
     by checkpoint + LoRA set (saves ~6 s per chunk, but holds a transformer through the next
-    encode and decode, so with Unload on the worker rebuilds per chunk as upstream does). The
+    encode and decode, so with Unload on the worker rebuilds per chunk as upstream does; with
+    offload (82) the wrapper is kept for the job and released per chunk only when needed,
+    `MEMORY.md`). The
     single-GPU `Builder.build` ignores the per-call `video_tools` kwarg (ARG002);
   - `ltx_pipelines.utils.samplers.tqdm` → a stepping wrapper that reports each step (no callback;
     `samplers.py:72`);
@@ -134,9 +136,10 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 ## Resident worker (decisions 11/19/33/55)
 
 - `ltx_worker.py --serve ~/.cache/ltx-alphagen/run/worker.sock`, plus `worker.sock.json` `{pid,
-  precision, model_dir, state loading|ready|busy|failed, vram_gb}`; stdout/stderr to
-  `run/worker.out`. One job per connection, sequentially. Another precision or model_dir → `restart`
-  (it exits; the client starts a matching one).
+  precision, model_dir, state loading|ready|busy|failed|exiting, time, vram_gb}`; stdout/stderr to
+  `run/worker.out`. An `exiting` record older than 10 min, or whose pid is no longer a Python process, is stale (a worker
+  killed during its exit, pid reused) and ignored; otherwise a job waits for that pid (PR #4 review). One job per connection, sequentially. Another precision or model_dir → `restart`
+  (it exits; the client waits for its pid to be gone, then starts a matching one: `MEMORY.md`).
 - Exits after a job with `unload: true`, after **5 min idle** (33; `$LTXAG_IDLE_TIMEOUT` for
   tests), or when `flame_pid` dies.
 - job.py's `ResidentChannel` starts the server (detached, own session) under an `flock`, connects,

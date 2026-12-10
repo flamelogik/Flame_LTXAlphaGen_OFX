@@ -19,9 +19,10 @@ option(LTXAG_DEV_BUILD "Prototype/test build: Prototype page, bypassable licence
 # 0.2.0 = MATTE MISSING for processed nodes (71), 6K refused with advice (72), install.sh messages;
 # 0.2.1 = Frame Hold for fast motion (74) with Auto per-chunk holds from measured motion (75);
 # 1.0.0 = Input Colour Auto / Bypass (76), first release by CI (77), macOS 15 minimum;
-# 1.0.1 = one Process at a time (78), preparing window (79), per-run matte index (80): fixes #1).
+# 1.0.1 = one Process at a time (78), preparing window (79), per-run matte index (80): fixes #1;
+# 1.1.0 = Memory tiers Auto / Fast / Balanced / Low Memory with weight offload for small GPUs (82), new tab layout).
 # Also the OFX plugin version (major.minor) and the release package name.
-set(LTXAG_VERSION "1.0.1")
+set(LTXAG_VERSION "1.1.0")
 string(REPLACE "." ";" LTXAG_VERSION_PARTS "${LTXAG_VERSION}")
 list(GET LTXAG_VERSION_PARTS 0 LTXAG_VERSION_MAJOR)
 list(GET LTXAG_VERSION_PARTS 1 LTXAG_VERSION_MINOR)
@@ -67,7 +68,7 @@ else()
 endif()
 
 # Pure logic, shared with the unit tests.
-add_library(ltxag_core STATIC ofx/src/chunk_plan.cpp ofx/src/vram_estimate.cpp ofx/src/roi.cpp ofx/src/motion.cpp
+add_library(ltxag_core STATIC ofx/src/chunk_plan.cpp ofx/src/vram_estimate.cpp ofx/src/offload.cpp ofx/src/roi.cpp ofx/src/motion.cpp
   ofx/src/prep_status.cpp)
 target_include_directories(ltxag_core PUBLIC ofx/src)
 
@@ -180,6 +181,10 @@ add_test(NAME marker_log COMMAND test_marker_log)
 add_executable(test_vram_estimate ofx/tests/test_vram_estimate.cpp)
 target_link_libraries(test_vram_estimate PRIVATE ltxag_core)
 add_test(NAME vram_estimate COMMAND test_vram_estimate)
+
+add_executable(test_offload ofx/tests/test_offload.cpp)
+target_link_libraries(test_offload PRIVATE ltxag_core)
+add_test(NAME offload COMMAND test_offload)
 
 add_executable(test_motion ofx/tests/test_motion.cpp)
 target_link_libraries(test_motion PRIVATE ltxag_core)

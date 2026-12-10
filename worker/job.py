@@ -21,8 +21,9 @@ Real worker (manifest has worker_python): talks to the RESIDENT worker server ov
 (ltx_worker.py --serve; decisions 11/19/33/55), starting it if none is running. Extra manifest
 fields: worker_socket, unload, flame_pid, colour ("Auto"|"Bypass"), colour_tag (the colourspace the
 host delivered; absent = ""), ocio_config, seed. holds[] (one per chunk, decisions
-74/75): the Frame Hold the worker applies; the progress weights chunks by model frames. Dummy worker: one subprocess
-per job, as before.
+74/75): the Frame Hold the worker applies; the progress weights chunks by model frames. offload
+("off"|"ram"|"disk") and sim_vram_gb (decision 82; absent = "off" / 0): passed to the worker, a
+change restarts it; memory (the tier, "low" = rebuild the transformer per chunk like Unload). Dummy worker: one subprocess per job, as before.
 Progress window (user request 2026-10-11): the worker's "stage"/"step" lines drive a Tracker;
 a 1 s ticker redraws "Chunk i/n · frames a–b of N · step k/8 · m:ss elapsed · about m:ss left",
 so the elapsed time proves the job is alive even in stages without steps. The time left appears
@@ -214,7 +215,9 @@ def record_vram(m: dict, line: str, state: str) -> None:
         return  # no preflight numbers (smoke tools, dummy): nothing to compare in the CSV
     path = os.path.join(os.path.dirname(log_path()), "vram_stats.csv")
     row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "job": m.get("job_id"), "state": state,
-           "precision": m.get("precision"), "width": m.get("width"), "height": m.get("height"),
+           # offload runs (82) apart from GPU-only ones, without changing the CSV's columns
+           "precision": m.get("precision") + (f"+offload-{m['offload']}" if m.get("offload", "off") != "off" else ""),
+           "width": m.get("width"), "height": m.get("height"),
            "model_w": est.get("model_w"), "model_h": est.get("model_h"), "model_frames": est.get("model_frames"),
            "chunks": len(m.get("chunks", [])), "resident": int(not m.get("unload", True)),
            "gpu": est.get("gpu"), "total_gb": est.get("total_gb"), "driver": est.get("driver"),
@@ -291,6 +294,24 @@ class SubprocessChannel:
         return f"exit {self.proc.returncode}"
 
 
+def rebuild_transformer(m: dict) -> bool:
+    """Decision 55: GPU-only with Unload on rebuilds the transformer per chunk (lower peak). With offload
+    (82) the streaming wrapper stays for the whole job, Unload on or off (the server exits after an Unload
+    job anyway): a rebuild re-pins ~40 GB of weights. The worker itself releases it for a chunk whose
+    decode would not fit next to it (Engine.release_for_chunk)."""
+    return bool(m.get("unload", True)) and m.get("offload", "off") == "off"
+
+
+def pid_gone(pid: int) -> bool:
+    """Exited, a zombie of ours included (reaped here: kill(pid, 0) answers for zombies)."""
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return True
+    except ChildProcessError:
+        pass
+    return not pid_alive(pid)
+
+
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -299,6 +320,10 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+EXIT_WAIT_S = float(os.environ.get("LTXAG_EXIT_WAIT", "120"))  # a replaced server's teardown (tests shorten it)
+STALE_EXITING_S = 600.0  # an "exiting" worker record older than this is left over from a killed worker
 
 
 class ResidentChannel:
@@ -320,7 +345,7 @@ class ResidentChannel:
             if first == "restart":
                 log.info(f"resident worker (pid {self.server_pid}) has other settings; replacing it")
                 conn.close()
-                self._wait_exit(self.server_pid, 60)
+                self._wait_gone(self.server_pid)
                 continue
             log.info(f"resident worker pid {self.server_pid} accepted the job (attempt {attempt + 1})")
             self.lines.put(first)
@@ -347,6 +372,12 @@ class ResidentChannel:
         with open(self.sock_path + ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)  # one starter at a time (two Process presses)
             info = self._info()
+            if info.get("state") == "exiting" and self._stale_exiting(info):
+                info = {}
+            if info.get("pid") and pid_alive(info["pid"]) and info.get("state") == "exiting":
+                log.info(f"resident worker pid {info['pid']} is exiting ({info.get('message', '')}); waiting for it")
+                self._wait_gone(info["pid"])
+                info = {}
             if info.get("pid") and pid_alive(info["pid"]) and info.get("state") in ("loading", "ready", "busy"):
                 self.server_pid = info["pid"]
                 log.info(f"reusing resident worker pid {self.server_pid} ({info.get('state')}, "
@@ -355,8 +386,9 @@ class ResidentChannel:
             m = self.m
             cmd = [m["worker_python"], "-I", "-B", m["worker"], "--serve", self.sock_path,
                    "--precision", m["precision"], "--flame-pid", str(m.get("flame_pid", 0)),
-                   *m.get("worker_args", [])]
-            if self.request.get("unload", True):
+                   "--offload", self.request.get("offload", "off"),
+                   "--sim-vram-gb", str(self.request.get("sim_vram_gb", 0.0)), *m.get("worker_args", [])]
+            if self.request.get("rebuild_transformer", True):
                 cmd.append("--rebuild-transformer")  # decision 55: lower peak when not resident
             out = open(os.path.join(os.path.dirname(self.sock_path), "worker.out"), "w")
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
@@ -393,10 +425,29 @@ class ResidentChannel:
         raise RuntimeError("timed out waiting for the resident worker")
 
     @staticmethod
-    def _wait_exit(pid: int, seconds: float) -> None:
-        deadline = time.time() + seconds
-        while pid_alive(pid) and time.time() < deadline:
-            time.sleep(0.2)
+    def _stale_exiting(info: dict) -> bool:
+        """An "exiting" record left behind by a worker killed during its exit (PR #4 review): if its pid was
+        reused, waiting for that pid would fail every job for EXIT_WAIT_S. A real exit takes seconds, from a
+        Python process; a record older than STALE_EXITING_S or a pid that isn't Python is stale."""
+        pid, age = info.get("pid"), time.time() - float(info.get("time") or 0)
+        name = oslayer.process_name(pid) if pid else ""
+        if age <= STALE_EXITING_S and "python" in name.lower():
+            return False
+        log.info(f"worker info says pid {pid} is exiting, but the record is {age:.0f} s old and that pid is "
+                 f"{name or 'gone'}: a stale record, ignored")
+        return True
+
+    def _wait_gone(self, pid: int) -> None:
+        """A replaced or exiting server must be gone before another one loads: its GPU and pinned host
+        memory are released only with the process. Not gone in time = an error, never a second load."""
+        t0, seconds = time.time(), EXIT_WAIT_S
+        while time.time() - t0 < seconds:
+            if pid_gone(pid):
+                log.info(f"resident worker pid {pid} exited after {time.time() - t0:.1f} s; its memory is free")
+                return
+            time.sleep(0.1)
+        raise RuntimeError(f"the previous worker (pid {pid}) did not exit within {seconds:.0f} s and still holds "
+                           "its memory; not starting another next to it")
 
     def kill(self) -> None:
         # Cancel must really free the GPU (Mac test 2026-10-13: GPU looked busy after a Cancel,
@@ -455,7 +506,8 @@ def main() -> int:
     cache.mark_pending(root, keys, os.getpid())
     t_start = time.time()
     log.info(f"start: {m['frames']} frames {m['width']}x{m['height']}, chunks={chunks}, "
-             f"merge={merge} roi={roi} holds={m.get('holds')} precision={m['precision']} simulate={m['simulate']} sim_seconds={m['seconds']} "
+             f"merge={merge} roi={roi} holds={m.get('holds')} precision={m['precision']} offload={m.get('offload', 'off')} unload={m.get('unload', True)} "
+             f"sim_vram_gb={m.get('sim_vram_gb', 0)} simulate={m['simulate']} sim_seconds={m['seconds']} "
              f"python={sys.executable} {sys.version.split()[0]} ui={ui}")
     cache.write_status(root, job_id, "running", "", chunks_done=0, chunks=len(chunks),
                        frames_done=0, frames=len(keys))
@@ -479,13 +531,16 @@ def main() -> int:
                        "chunks": chunks, "out_prefix": out_prefix, "colour": m.get("colour", "Bypass"),
                        "colour_tag": m.get("colour_tag", ""), "ocio_config": m.get("ocio_config", ""), "precision": m["precision"],
                        "model_dir": m["model_dir"], "unload": bool(m.get("unload", True)),
-                       "seed": int(m.get("seed", 1234)), "holds": holds}
+                       "seed": int(m.get("seed", 1234)), "holds": holds,
+                       "offload": m.get("offload", "off"), "sim_vram_gb": float(m.get("sim_vram_gb", 0.0) or 0.0),
+                       "rebuild_transformer": rebuild_transformer(m)}
             channel = ResidentChannel(m, request, progress, tracker)
         else:
             channel = SubprocessChannel(
                 [sys.executable, "-I", "-B", m["worker"], "--in", m["input"],
                  "--chunks", ",".join(f"{s}:{n}" for s, n in chunks), "--out-prefix", out_prefix,
-                 "--seconds", str(m["seconds"]), "--simulate", m["simulate"], "--precision", m["precision"]])
+                 "--seconds", str(m["seconds"]), "--simulate", m["simulate"], "--precision", m["precision"],
+                 "--offload", m.get("offload", "off")])
     except KeyboardInterrupt:
         state, message = "cancelled", "cancelled by user"
     except Exception as exc:  # noqa: BLE001 - becomes the job's failure message

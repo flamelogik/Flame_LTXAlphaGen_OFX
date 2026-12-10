@@ -24,6 +24,30 @@ class ProcessNameTest(unittest.TestCase):
         self.assertEqual(oslayer.process_name(0), "")
 
 
+class OomPriorityTest(unittest.TestCase):
+    def test_file_and_message(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "platform", "linux"):
+            path = os.path.join(d, "oom_score_adj")
+            self.assertIn("oom_score_adj set to 1000", oslayer.prefer_oom_kill(path))
+            with open(path) as f:
+                self.assertEqual(f.read(), "1000")
+            self.assertIn("not set", oslayer.prefer_oom_kill(os.path.join(d, "missing", "x")))
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertEqual(oslayer.prefer_oom_kill(), "")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc")
+    def test_real_proc_unprivileged(self):
+        # In a child, so this test process keeps its own value. Raising needs no privilege.
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from ltxag_worker import oslayer; "
+                "print(oslayer.prefer_oom_kill()); print(open('/proc/self/oom_score_adj').read().strip())")
+        out = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(HERE, "..")], capture_output=True,
+                             text=True, check=True).stdout.splitlines()
+        self.assertIn("set to 1000", out[0])
+        self.assertEqual(out[1], "1000")
+
+
 class WindowCommandTest(unittest.TestCase):
     def test_disabled_is_a_no_op(self):
         win = oslayer.ProgressWindow("t", 500, False)

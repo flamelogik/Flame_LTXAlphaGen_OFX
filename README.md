@@ -6,15 +6,13 @@ Generate an alpha matte from an RGB clip, directly in Flame, using Lightricks'
 **LTX-2.5 Alpha Gen** IC-LoRA. It runs locally on your own GPU: NVIDIA on Linux, or Apple
 Silicon on macOS. There is no cloud service and no ComfyUI.
 
-> **Status: v1.0.** The plugin works in Flame and has produced good mattes on real footage.
-> Setup is guided, and the viewer refreshes by itself when a job finishes. Since 0.1.4: **macOS
-> on Apple Silicon** (much slower than a large NVIDIA GPU; see [macOS](#macos-apple-silicon));
-> since 0.1.5: about 1.4× faster processing on M1-family Macs (an fp16 copy of the model); new in
-> 0.2: a processed node whose matte goes missing shows MATTE MISSING instead of passing through;
-> new in 0.2.1: **Frame Hold** for clips with fast motion (sharper, steadier edges; `Auto` holds
-> only the parts that need it, see [Motion](#motion)); new in 1.0: **Input Colour Auto**, where
-> Flame converts the source and no colour space has to be picked, and the Mac build runs on
-> macOS 15 and later.
+> **Status: v1.1.** The plugin works in Flame and has produced good mattes on real footage.
+> Setup is guided, and the viewer refreshes by itself when a job finishes. It runs on Linux with
+> NVIDIA GPUs and on macOS with Apple Silicon (much slower; see [macOS](#macos-apple-silicon)).
+> New in 1.1: the **Memory** setting, so NVIDIA cards with 8 to 32 GB can run it too, given
+> plenty of system RAM (see [Memory](#memory)). Earlier: **Input Colour Auto** (1.0), **Frame
+> Hold** for fast motion (0.2.1, see [Motion](#motion)), `MATTE MISSING` instead of a silent
+> pass-through (0.2), and the fp16 model copy for M1-family Macs (0.1.5).
 > See [Status and roadmap](#status-and-roadmap) for what is not built yet.
 
 ## How long does it take?
@@ -40,42 +38,45 @@ has run the plugin on those Macs yet. Macs need at least 128 GB of memory for th
 (read full details further down)
 
 - Download the release bundle, unpack it, and run install.sh with 'sudo'. You can find
-the install bundles for Linux and MacOS in the right-hand toolbar of GitHub when you
+the install bundles for Linux and macOS in the right-hand toolbar of GitHub when you
 click on releases.
-- Launch Flame, setup a new batch group and add 'LTX Alpha Gen' OFX node after a media file
+- Launch Flame, set up a new Batch group and add the 'LTX Alpha Gen' OFX node after a media file.
 - The first run requires some setup. Open the plugin's Setup tab:
 
-1. View the license file. You are responsible for meeting all LTX license requirements, and
+1. View the licence. You are responsible for meeting all LTX licence requirements, and
 respecting the revenue threshold (USD 10M) above which you need a paid licence from Lightricks.
 2. If satisfied, tick 'I Accept' to unlock the rest of the functions.
 3. You need to enter your Hugging Face token to facilitate the download. If you don't have
 one yet, sign up for a free account to generate one, and accept the terms of the two LTX
-model repos there (see Setup below). **Important**: you need to accept the licensing terms 
-on Hugging Face for the LTX 2.5 base model and the IC Lora Alpha Gen, otherwise the download
+model repos there (see Setup below). **Important**: you need to accept the licensing terms
+on Hugging Face for the LTX-2.5 base model and the Alpha Gen IC-LoRA, otherwise the download
 may fail. Please check https://huggingface.co/Lightricks/LTX-2.5 and 
 https://huggingface.co/Lightricks/LTX-2.5-22b-IC-LoRA-Alpha-Gen.
 4. You can change the folder where models will be stored from the default.
 5. Important: if you have previously downloaded these model files, you can provide the 
-folder where they are ('Existing Models'), and the plugin will copy them locally instead of
-re-downloading them.
-6. Click 'Download'. This will download ~80GB and can take 30+ minutes depending on your 
-Internet connection. You will see a progress bar during this time.
+folder where they are ('Existing Models'), and the plugin will link to them or copy them
+instead of downloading them again.
+6. Click 'Download'. This will download ~80 GB and can take 30+ minutes depending on your
+internet connection. You will see a progress bar during this time.
 7. Switch to the main tab of the plugin for the rest.
-8. If your media is not in Rec709, set the color space your media is in. The plugin will
-convert it to fit the model's requirements.
-9. Check the precision of the model. The plugin will automatically check your GPU and 
-available VRAM and guide you. If you're low on VRAM, it may be useful to go to the Flame
-Resource Manager and purge unused VRAM so the plugin can use it.
+8. Leave **Input Colour** on Auto and make sure the clip's colour space is tagged correctly in
+Flame: Flame then converts it for the model. Use Bypass only for Rec.709 video.
+9. Check the precision of the model. The plugin checks your GPU and its free memory and
+guides you. If you're low on VRAM, it may be useful to go to the Flame Resource Manager and
+purge unused VRAM so the plugin can use it.
 10. If you process multiple media, uncheck 'Unload GPU' and the model will be kept in
-memory reducing runtime considerably. This needs more VRAM: on a 48 GB card, leave it on.
-11. If your GPU has low VRAM, use a smaller chunk size. It reduces the needed VRAM size. 
+memory reducing runtime considerably. The kept model holds about 22 GB of VRAM (fp8) all the
+time, also while the next chunk runs: on a card with 48 GB or less, leave Unload GPU on.
+11. If your GPU has less than 32 GB, leave 'Memory' on Auto (see [Memory](#memory)), and use a
+smaller chunk size if it still doesn't fit. A smaller chunk size needs less VRAM.
 Be aware the model could change the 'dominant object' in different chunks, and that 
 there will be seams. Make an informed choice.
-12. You can provide an ROI to focus on one part of the shot. Create a matte outside of
-the plugin via standard Flame nodes, and connect it to the matte channel of the plugin.
+12. Optional: use the node's Matte input to specify an ROI that focuses on one part of the
+shot (see [ROI](#roi-alpha)).
 13. Click the 'Process' button to run the model. It will show a progress bar and time
 estimate. Once the processing is complete it will automatically update the viewer. 
-In Auto the image output shows the picture (display-referred) with a magenta overlay of the matte, and the matte output has the matte. In Bypass both outputs show the matte.
+With Input Colour on Auto the image output shows the picture (display-referred) with a magenta
+overlay of the matte, and the matte output has the matte. In Bypass both outputs show the matte.
 14. The output is cached locally to avoid re-running the model. If you're done you 
 may want to use the 'Purge Cache' button to purge those files. 
 
@@ -100,21 +101,15 @@ following the guidelines at https://github.com/flamelogik
 
 ## Requirements
 
-- Autodesk Flame on **Linux** (developed and tested on Rocky Linux 9.7 with Flame 2027.1), or on
+- Autodesk Flame on **Linux** (developed and tested on Rocky Linux 9.7 with Flame 2027.1 and 2027.2), or on
   **macOS** with Apple Silicon (see [macOS](#macos-apple-silicon) for its own requirements).
-- An **NVIDIA GPU with a lot of VRAM**. Measured peak usage with the official LTX pipeline:
-
-  | Size | Frames | bf16 | fp8 |
-  |---|---|---|---|
-  | 1920×1088 | 49 | 44.9 GB | 27.5 GB |
-  | 1920×1088 | 97 | 51.7 GB | 34.1 GB |
-  | 1920×1088 | 145 | 58.8 GB | 41.3 GB |
-  | 3840×2176 | 49 | 67.8 GB | 54.1 GB |
-
-  fp8 saves about 17 GB with no speed cost. Expect roughly 1.6 s per HD frame. Keeping the model
-  loaded between jobs (Unload GPU off) needs more: about 57 GB for HD at 145 frames in fp8.
-  6K is not supported: scale the clip down before the node and the matte up after it, or use a
-  region of interest (the source alpha) so the processed area fits. A 24 GB card is too small; on a 48 GB card use fp8.
+- An **NVIDIA GPU**. With 32 GB or more the whole model runs on the GPU. Cards with 8 to 32 GB
+  work with the [Memory](#memory) setting, which keeps the model in the computer's RAM instead:
+  then the computer needs about 40 to 55 GB of **free RAM** (64 GB or more installed). See
+  [What fits on my GPU?](#what-fits-on-my-gpu).
+- Frames up to 145 per chunk (longer clips are split into chunks) and sizes below 6K: 6K is not
+  supported, so scale the clip down before the node and the matte up after it, or use a region
+  of interest (the source alpha) so the processed area is smaller.
 - About **80 GB of disk** in the Model Folder (73 GB of model files plus the ~7 GB LTX runtime),
   plus space for the matte cache (about 4 MB per HD frame).
 - Internet access during Setup (Hugging Face, GitHub, PyPI). After Setup, processing runs offline.
@@ -128,7 +123,8 @@ following the guidelines at https://github.com/flamelogik
 ### macOS (Apple Silicon)
 
 The Mac version runs the same model with PyTorch on the Apple GPU (MPS). It works, but it is
-**much slower** than a large NVIDIA card. Tested on an M1 Ultra with 128 GB (Flame 2027.2):
+**much slower** than a large NVIDIA card. Measured on an M1 Ultra with 128 GB (bf16, before the
+fp16 copy and on macOS 15; both made it faster since):
 
 | Clip | Time | Memory used |
 |---|---|---|
@@ -139,10 +135,11 @@ The Mac version runs the same model with PyTorch on the Apple GPU (MPS). It work
 That is about 50 s per HD frame (a large NVIDIA GPU: about 1.6 s). It suits short shots,
 lower resolutions or overnight runs.
 
-- **Memory:** the GPU shares the Mac's memory and can use about 75% of it. With 128 GB, Full
-  chunks (145 frames) at HD don't fit; **Chunk Size Auto** picks Half or Quarter for you.
-  Going over the limit makes macOS swap to disk (everything slows down) rather than stop with
-  an error.
+- **Memory:** the GPU shares the Mac's memory and can use most of it (about 75 % on macOS 15,
+  a little more on macOS 26). With 128 GB, Full chunks (145 frames) at HD don't fit; **Chunk Size
+  Auto** picks Half or Quarter for you. Going over the limit makes macOS swap to disk (everything
+  slows down) rather than stop with an error. The **Memory** setting is for NVIDIA GPUs only: on
+  a Mac it is greyed out and the model always runs fully on the GPU.
 - **Precision:** bf16. fp8 doesn't exist on the Apple GPU; choosing it shows a message. On Macs
   where it is faster (the M1 family), Setup also makes an **fp16 copy** of the main model
   (42 GB more disk, about 1.4× faster processing, same matte) and the plugin uses it by itself.
@@ -187,9 +184,14 @@ Batch Render are instant.
 - Mattes are cached per source frame and settings. Changing Input Colour or Precision gives a
   new matte (`MATTE MISSING` until you process), and switching back finds the earlier one.
 - **A processed node never passes through silently.** If its matte is missing (the cache was
-  purged or swept, the setup moved to another machine, or the source changed upstream), both
-  outputs show `MATTE MISSING` and the render fails, so a node deep in a setup gets noticed.
-  Press Process to make the mattes again; **Purge Cache** returns the node to pass-through.
+  purged or swept, the setup moved to another machine, or a setting that changes the matte was
+  changed), both outputs show `MATTE MISSING` and the render fails, so a node deep in a setup
+  gets noticed. Press Process to make the mattes again; **Purge Cache** returns the node to
+  pass-through.
+- **A changed source keeps its matte.** If the picture upstream changes after Process (a grade,
+  or a denoiser that gives slightly different pixels on every render), the node keeps showing the
+  mattes from its last Process; a clearly different picture adds the footer note `Source changed
+  since Process`. Press Process again when you want new mattes.
 
 ## Installation
 
@@ -206,8 +208,8 @@ installed later, per user, from inside Flame (see [Setup](#setup)).
 3. Run the installer with sudo (it writes to Flame's OFX folder):
 
    ```
-   tar xzf LTXAlphaGen-1.0.1-rocky9.tar.gz     # or ...-macos-arm64.tar.gz
-   cd LTXAlphaGen-1.0.1
+   tar xzf LTXAlphaGen-1.1.0-rocky9.tar.gz     # or ...-macos-arm64.tar.gz
+   cd LTXAlphaGen-1.1.0
    sudo ./install.sh
    ```
 
@@ -306,27 +308,141 @@ repo's terms you still need to accept.
 2. Leave **Input Colour** on Auto if the clip's colour space is tagged correctly in Flame (see
    below).
 3. Press **Process**.
-4. Watch the progress window, for example
+4. A small window shows while the plugin reads the clip (it has Cancel too; long or slow clips
+   can take minutes). Then watch the progress window, for example
    `Chunk 2/3 · frames 121–265 of 300 · step 5/8 · 3:12 elapsed · about 2:40 left`.
    The elapsed time ticks every second; the time left appears after the first two steps.
    **Cancel** stops the job and frees the GPU.
 5. When the job finishes, the viewer steps one frame and back to refresh, and shows the matte.
 
 While a job runs, the frames show `PROCESSING`. You can keep working in Flame, but avoid other
-GPU-heavy work while processing.
+GPU-heavy work while processing. One job runs at a time: while one runs, Process on any node
+says so and does nothing; press it again when the job has finished or been cancelled.
 
-**Before a job starts**, the plugin estimates the GPU memory the clip needs from its size and
-frame count. If that is more than is free (minus the VRAM Reserve), it asks whether to continue,
-and lists what Flame and other applications hold on the GPU. The estimate errs on the safe side.
-If you continue and the GPU really runs out, the job stops with an out-of-memory error; Flame is
-not affected.
+**Before a job starts**, the plugin checks that the clip fits: GPU memory, and with Balanced or
+Low Memory also the computer's RAM (see [Memory](#memory)). If the GPU may be too small, it asks
+once whether to start anyway; the estimate errs on the safe side, so Yes often works. If the GPU
+really runs out, the job stops with an out-of-memory error and Flame keeps running. If there is
+not enough free RAM, it does not start at all and says what it needs.
+
+## Memory
+
+The model is large: run fully on the GPU it needs about 25 GB for short HD chunks and over 40 GB
+for long ones. The **Memory** setting (GPU Memory column) decides how it fits on your card. It is
+for NVIDIA GPUs; on a Mac it is greyed out and the model always runs fully on the GPU.
+
+| Memory | What it does | For GPUs with |
+|---|---|---|
+| `Auto` (default) | picks one of the three below each time you press Process, from the free GPU memory, the free RAM and the clip size | any size |
+| `Fast (32 GB+)` | the whole model on the GPU; the fastest, and the only one that can run bf16 | 32 GB or more |
+| `Balanced (16-32 GB)` | the model's weights stay in the computer's RAM and stream to the GPU for every step; fp8 | 16 to 32 GB |
+| `Low Memory (8-16 GB)` | like Balanced, with less working room on the GPU: shorter chunks, slower decoding; fp8 | 8 to 16 GB |
+
+**Leave it on Auto.** Auto uses Fast whenever the clip fits and only moves to Balanced or Low
+Memory when it has to; with Chunk Size on Auto it also takes the longest chunks that fit. A mode
+set by hand is used as it is (useful for testing). If a node is set to bf16 and only Balanced or
+Low Memory would fit, the plugin asks before switching it to fp8. The matte is the same in every
+mode for the same chunks and precision (tiny differences can come from the decoder working in
+smaller pieces when memory is tight).
+
+### What fits on my GPU?
+
+GPU memory one chunk needs, in fp8 (bf16 adds about 17 GB to Fast). These are the plugin's own
+estimates, which err on the safe side; "measured" figures are from an RTX PRO 6000 (96 GB), for
+Balanced and Low Memory with its memory limited to the size of a smaller card:
+
+| Chunk | Fast | Balanced | Low Memory |
+|---|---|---|---|
+| 720p, 33 frames | 23 GB | 9 GB (measured 8.1) | 6.5 GB (measured 5.4) |
+| 720p, 73 frames | 25 GB | 14 GB (measured 13.2) | 9.6 GB |
+| 720p, 145 frames | 30 GB | 23 GB (measured 22.4) | 15 GB |
+| HD, 33 frames | 25 GB | 14 GB (measured 12.7) | 9.6 GB (ran within 8 GB) |
+| HD, 73 frames | 31 GB (measured 29.4–29.9 on an RTX A6000) | 25 GB (measured 24.3) | 16.5 GB (ran within 16 GB) |
+| HD, 145 frames | 42 GB (measured 41.3) | 42 GB (measured 41.6) | 29 GB |
+
+UHD with 49-frame chunks needs about 54 GB in fp8 (measured). What Auto would pick on a card
+that is otherwise idle (an estimate: Flame and your display use about 3 GB of it, plus the VRAM
+Reserve; real 8, 12 and 16 GB cards have not been tested):
+
+| GPU | 720p | HD |
+|---|---|---|
+| 8 GB | borderline: Low Memory needs about 6.5 GB free | only small crops (an ROI of about 512×512 pixels) |
+| 12 GB | Low Memory, 33-frame chunks | borderline: Low Memory, 33-frame chunks (about 9.6 GB) |
+| 16 GB | Balanced, 33-frame chunks | Low Memory, 33-frame chunks |
+| 24 GB | Balanced, 73-frame chunks | Balanced, 33-frame chunks |
+| 32 GB | Fast, 73-frame chunks | Fast, 33-frame chunks |
+| 48 GB | Fast, 145-frame chunks | Fast, 73-frame chunks (145 is borderline) |
+| 80 GB and more | Fast, any chunk size, bf16 | Fast, any chunk size, bf16 |
+
+A small region of interest (the source alpha, see [ROI](#roi-alpha)) needs far less memory than
+the full frame, on any card.
+
+### Balanced and Low Memory need a lot of RAM
+
+These modes keep the model's weights in the computer's RAM, locked so they can't be swapped to
+disk: about 35 GB while the model loads (27 GB afterwards), plus room for the clip's frames. The
+whole clip is staged, so the need grows with its length. Free RAM needed with Low Memory (the
+plugin's estimate, a few GB on the safe side):
+
+| Clip | 33 frames | 73 frames | 145 frames or more |
+|---|---|---|---|
+| 720p | 38 GB | 40 GB | 43–44 GB |
+| HD | 40 GB | 44 GB | 52–55 GB |
+
+Balanced needs 4 to 6 GB more, which it keeps free for Flame. In practice that means a machine
+with 64 GB of RAM or more. If there isn't enough free RAM, Process does not start: a message says
+how much the mode needs and how much the computer has free. Nothing is processed; close other
+applications and try again.
+
+### Speed
+
+- **Fast** is the fastest.
+- **Balanced** streams the weights to the GPU for every step. On the RTX PRO 6000 (PCIe 5) each
+  step took at most 4 % longer than Fast. On older PCIe generations it costs more (not measured).
+- **Low Memory** streams the same way and decodes the matte in smaller pieces (an HD 33-frame
+  decode took 8 to 12 s instead of 6 s). On a very small card it also reloads the model for every
+  chunk (an HD 33-frame chunk took about 49 s within 8 GB, 38 s within 12 GB where the model
+  stays loaded). That is quick while the 42 GB
+  model file sits in the system's file cache, but a machine with 64 GB of RAM or less may have
+  to read it from disk each time: about 5 minutes per chunk from a disk that reads 0.12 GB/s
+  (measured), much less from a fast NVMe drive (not measured).
+- With streaming, every chunk streams all the weights at every step, so fewer, longer chunks are
+  faster overall.
+
+### If a job is refused or runs out of memory
+
+- Leave **Memory** on Auto (the refusal message suggests it when a mode was set by hand).
+- Use a **region of interest** or crop: the model then sees a smaller picture.
+- Pick a smaller **Chunk Size** (Half or Quarter).
+- Turn **Unload GPU** on: a kept model holds about 22 GB (fp8) between jobs.
+- Free memory: close other applications; in Flame, purge unused VRAM in the Resource Manager.
+- Work on a smaller copy: scale the clip down before the node and the matte up after it.
+
+### Running with little memory
+
+If the computer does not have the RAM Balanced and Low Memory need, the plugin refuses to run
+them. On Linux the worker marks itself as the first process to stop if memory runs out anyway,
+so Flame should survive (tested with a stand-in for Flame in a memory-limited group); the job then
+fails with "ended unexpectedly (signal 9)". In a test limited to 32 GB, without Flame, the worker
+was stopped within 10 seconds while loading the model.
+
+As a last resort there is a much slower mode that reads the weights from the model file on disk
+at every step instead of keeping them in RAM (about 9 GB of free RAM for HD with 33-frame clips).
+It is off by default. To allow it, add `offload_disk=1` to `~/.config/ltx-alphagen/config.conf`
+(or set the environment variable `LTXAG_OFFLOAD_DISK=1` before starting Flame); Low Memory then
+uses it when the weights don't fit in RAM, and asks first. It reads about 42 GB per step: from a
+RAID at 0.12 GB/s we measured about 40 minutes per chunk; a hard disk or a network share is the
+same or worse; a fast NVMe drive should take a few minutes per chunk (not measured). It is only
+fast while the whole model file stays in the system's file cache, which needs about as much RAM
+as not using it. It is not supported, and it has not been measured on a 32 GB machine.
 
 ## Controls
 
-The node has two tabs: the first holds **Alpha Gen**, **Performance**, **Chunking**, **ROI** and
-**Cache**; the
-**Setup** tab holds **Licence**, **Models** and **Support**. Settings marked *per user* are
-shared by all your nodes and projects; the others are saved with each node.
+The node has two tabs. The first has six columns: **Alpha Gen**, **GPU Memory**, **Chunking**,
+**Motion**, **ROI (Alpha)** and **Cache**; the **Setup** tab has **Advanced**, **Licence**,
+**Models** and **Support**.
+Settings marked *per user* are shared by all your nodes and projects; the others are saved with
+each node.
 
 ### Alpha Gen
 
@@ -352,21 +468,22 @@ shared by all your nodes and projects; the others are saved with each node.
   not affected. The image output shows the plain source on such frames, except
   `SETUP REQUIRED`, which shows on the image output as well.
 
-### Performance
+### GPU Memory
 
+- **Memory**: `Auto` (default), `Fast (32 GB+)`, `Balanced (16-32 GB)` or `Low Memory (8-16 GB)`;
+  see [Memory](#memory). NVIDIA only (greyed out on a Mac). Balanced and Low Memory always run in
+  fp8: Precision then shows fp8 and can't be changed.
 - **Precision**: `bf16` (reference quality) or `fp8` (about 17 GB less GPU memory, same speed).
   Each precision has its own cached mattes. The built-in default is bf16 if an HD 145-frame
   chunk fits in the free VRAM, otherwise fp8. Nothing is ever downgraded silently.
 - **Unload GPU**: on (default): the model is unloaded when this node's job ends, and all GPU
   memory goes back to Flame. Off: the model stays loaded, so the next job skips loading it
-  (measured: a small job took 11 s instead of 22 s) and each chunk saves ~6 s of setup. It costs
-  more GPU memory and holds it between jobs. A loaded model unloads itself after 5 minutes without jobs, and when Flame
-  quits. With several Alpha Gen nodes, turn Unload GPU off on all but the last node you process.
-- **VRAM Reserve**: GPU memory (GB) kept free for Flame while processing. The default is 5% of
-  the VRAM that was free when the plugin loaded.
-- **Save Default** (*per user*): makes this node's Precision, Unload GPU and VRAM Reserve the
-  defaults for every new node. Order of precedence: built-in default, then your saved default,
-  then the node's own setting.
+  (measured: a small job took 11 s instead of 22 s) and each chunk saves about 6 s of setup. It
+  holds GPU memory between jobs and between the chunks of a job: about 22 GB (fp8) or 37 GB
+  (bf16), which each chunk then has less to work with. When a job fits only with the model
+  unloaded, the plugin unloads it for that job by itself and says so in the footer. A loaded model
+  unloads itself after 5 minutes without jobs, and when Flame quits. With several Alpha Gen
+  nodes, turn Unload GPU off on all but the last node you process.
 
 ### Chunking
 
@@ -397,7 +514,6 @@ shared by all your nodes and projects; the others are saved with each node.
   motion inside it, so a rough garbage matte around the subject is enough. Changing the setting
   needs a new Process; the mattes of each setting are cached separately. `Off` (default) is
   right for most shots.
-- **Version**: the plugin's version and build, shown for support.
 
 ### ROI (Alpha)
 
@@ -426,11 +542,20 @@ separately from those without.
 
 - **Cache Folder** (*per user*): where mattes are stored. Default `~/.cache/ltx-alphagen/mattes`.
 - **Cache Size**: how much the cache holds.
-- **Purge Cache**: delete the cached mattes of this node's clip for its current Input Colour
-  and Precision (mattes made with other settings stay).
+- **Purge Cache**: delete the mattes of this node's last Process (mattes made with other
+  settings stay). The node then passes its source through again.
 - **Purge All**: delete every cached matte of every node and project.
 - Old mattes are also swept automatically when Flame starts: unused for 30 days, or least
   recently used first when the cache passes 50 GB.
+
+### Advanced (Setup tab)
+
+- **VRAM Reserve**: GPU memory (GB) kept free for Flame while processing. The default is 5% of
+  the VRAM that was free when the plugin loaded.
+- **Save Default** (*per user*): makes this node's Precision, Unload GPU, VRAM Reserve and Memory the
+  defaults for every new node. Order of precedence: built-in default, then your saved default,
+  then the node's own setting.
+- **Version**: the plugin's version and build, shown for support.
 
 ### Licence (Setup tab)
 
@@ -454,13 +579,13 @@ separately from those without.
 
 | What | Where |
 |---|---|
-| Plugin | `/usr/OFX/Plugins/LTXAlphaGen.ofx.bundle` |
+| Plugin | `/usr/OFX/Plugins/LTXAlphaGen.ofx.bundle` (macOS: `/Library/OFX/Plugins/`) |
 | Refresh hook | `/opt/Autodesk/shared/python/ltx_alphagen_hook.py` |
 | Models and LTX runtime | your Model Folder (`runtime/` holds the code and Python packages) |
 | Settings (per user) | `~/.config/ltx-alphagen/config.conf` |
 | Matte cache | your Cache Folder (default `~/.cache/ltx-alphagen/mattes`) |
 | Logs | `~/.cache/ltx-alphagen/logs/` (`ltx-alphagen.log`, `vram_stats.csv`) |
-| Frames during a job | `/dev/shm` (removed when the job ends) |
+| Frames during a job | `/dev/shm` (macOS: your temporary folder); removed when the job ends |
 
 ## Licensing
 
@@ -477,18 +602,18 @@ separately from those without.
 - The Python packages Setup installs (PyTorch, NVIDIA CUDA libraries, OpenColorIO and others)
   come from their public sources under their own licences.
 
-This is not legal advice, and the licensing notes will be reviewed before a public release.
+This is not legal advice.
 
 ## Status and roadmap
 
 **Works today:** the plugin in Flame with the real Alpha Gen worker, on Linux (NVIDIA) and on
 macOS (Apple Silicon, slower); guided Setup (runtime
 install, Hugging Face download, reuse of existing model files, checksum verification); input
-colour conversion; bf16 and fp8; a resident model with Unload GPU; a clip-size-aware memory check
-with a warning; a progress window with time left; automatic viewer refresh; the disk matte cache;
+colour conversion (Input Colour Auto); bf16 and fp8; the Memory setting for 8 to 32 GB cards; a
+resident model with Unload GPU; a clip-size-aware memory check; a progress window with time left; automatic viewer refresh; the disk matte cache;
 chunking for long clips with selectable chunk size (including Auto for smaller GPUs) and merge
-mode (Smooth or optical-flow Flow Warp); a region of interest taken from the picture's alpha;
-logging and Collect Logs.
+mode (Smooth or optical-flow Flow Warp); Frame Hold for fast motion; a region of interest taken
+from the picture's alpha; logging and Collect Logs.
 
 ### On the roadmap
 

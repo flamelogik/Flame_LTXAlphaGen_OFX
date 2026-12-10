@@ -12,7 +12,8 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 - `src/transport.*`: staged frame files, written with `write()`, never mmap (no SIGBUS in Flame).
 - `src/process.*`: `posix_spawn` in its own process group with a cleaned env (strips `PYTHON*`,
   `LD_LIBRARY_PATH`, `LD_PRELOAD`, `HF_TOKEN`; macOS also `DYLD_*`); detached launch via `sh &`.
-- `src/vram_estimate.*`: the memory model (decisions 34/56). `src/log.*`, `env_info.*`,
+- `src/vram_estimate.*`: the memory model (decisions 34/56; offload 82). `src/offload.*`: Memory tiers, host-RAM
+  need, the Disk flag and the memory simulation (82, pure). Design: `MEMORY.md`. `src/log.*`, `env_info.*`,
   `marker.*` (marker + overlay), `user_config.*`, `half.h` (F16C; NEON on ARM64).
 - `src/platform.h` (64): `stagingDir`, `queryVram`, `queryGpuProcesses`, `processName`,
   `platformSnapshot`, `showTextFile`; CMakeLists.txt picks the files (another OS stops configure).
@@ -39,11 +40,14 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 
 ## UI and outputs
 
-- **37/52.** Layout follows Flame's rules (below). Tab 1: Alpha Gen, Performance, Chunking, ROI,
-  Cache, Motion (6 columns; Motion took over the spacer column and holds Frame Hold + the
-  Version label "0.2.0 (git hash)", so a Flame test shows which build is loaded), so Licence,
-  Models, Support overflow to tab 2, which Flame names "Setup" after the 2nd OFX page. Layout
-  in Flame UNVERIFIED since 74.
+- **37/52.** Layout follows Flame's rules (below). Tab 1, exactly 6 columns (user, 2026-12-05):
+  Alpha Gen (Input Colour, Process, Status, Show Marker: 5 rows) | GPU Memory (Memory, Precision,
+  Unload GPU: 5; Memory defined first) | Chunking (Chunk Size, Merge: 4) | Motion (Frame Hold: 2) |
+  ROI (Alpha) (4) | Cache (5). So the Setup page's groups overflow to tab 2, which Flame names
+  "Setup" after the 2nd OFX page: Advanced (VRAM Reserve, Save Default, the Version label
+  "x.y.z (git hash)", so a Flame test shows which build is loaded: 3 rows) | Licence | Models |
+  Support. Group ids `grpGpu` and `grpAdvanced` are new (`grpPerf` is gone, `grpMotion` kept);
+  param names unchanged. Layout in Flame UNVERIFIED since this change.
 - **41.** Plain string fields get a caption label above them ("Token used HH:MM, not stored").
 - **44.** Frames without a matte show a faint "no media"-style marker in the matte output: stripes
   at 0.08, caption at 0.30 (PROCESSING / NOT CONNECTED / NOT SUPPORTED; "Show Marker" off gives
@@ -179,53 +183,10 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
     node's matte socket arrives in the source alpha.
 - **Limits:** Process stages and reprocesses the **whole clip** (~12.5 MB per HD frame staged).
 
-## Preflight and the memory model (decisions 34, 56)
+## Preflight, the memory model and the Memory tiers (decisions 34, 56, 82)
 
-- **56. Warn instead of refusing, record every run, learn locally later.** The estimate comes
-  from one 96 GB card, so unseen GPUs may be over- or under-estimated.
-  - **Yes/No warning (built):** `sendMessage(eMessageQuestion)`; Yes processes, No cancels; no
-    answer → proceed with a footer warning. Lists the estimate, free + LTX worker − reserve, and
-    what Flame and other apps hold (NVML per process). A live resident worker's memory always
-    counts as available, whatever its precision (a mismatch restarts it).
-  - **Record (built):** the manifest carries estimate, free, total, resident, reserve, model size,
-    GPU, driver, warned; the worker's `vram` line and job.py's `logs/vram_stats.csv` row are in
-    `worker/CLAUDE.md`.
-  - **Step 2, local correction (not planned until needed, user 2026-10-14):** one factor per precision = median(observed /
-    predicted) over successful runs; inactive below ~10 runs; clamped ~0.8–1.3; falls slowly, rises
-    fast after an OOM or near-OOM; in the user config, logged, with a "Reset estimate" action.
-  - **Caveat:** a success only bounds the need from above, an OOM from below; use allocated /
-    lowest-free numbers (not nvidia-smi).
-- **Measurements** (official CLI, RTX PRO 6000 Blackwell 96 GB, fresh process per run incl. model
-  load, Gemma loaded and freed in process):
-
-  | Size | Frames | bf16 peak | fp8 peak | Time |
-  |---|---|---|---|---|
-  | 1920×1088 | 49 | 44.9 GB | 27.5 GB | ~73 s |
-  | 1920×1088 | 97 | 51.7 GB | 34.1 GB | ~144 s |
-  | 1920×1088 | 145 | **58.8 GB** | **41.3 GB** | ~239 s |
-  | 3840×2176 | 49 | 67.8 GB | 54.1 GB | ~425 s |
-  | 6144×3264 | 49 / 25 | — | fails | — |
-
-  fp8 saves ~17 GB at no speed cost; HD needs ~0.145 GB and ~1.6 s per frame.
-- **RTX A6000 48 GB** (Ampere, a user's `vram_stats.csv`, plugin 0.1.2/0.1.3, 2026-10-12/14):
-  fp8 HD × 73 estimated 31.5, used 29.4–29.9 GB (4 runs), 268–290 s per chunk (~2.7× the
-  Blackwell); bf16 HD Quarter (33) estimated 42.8, used 41.5 GB, lowest free 3.2 GB, ~115 s per
-  chunk. The estimate is 1.2–2 GB high here (safe); its warnings for fp8 Full 145 (42.2 vs 42.1)
-  and bf16 Half (48.7 vs 41.0) were declined, so those are untested.
-- **Estimate** (`test_vram_estimate`): need = 19.5 GB (fp8) or 36.8 GB (bf16) + 0.0718 GB per
-  Mpx·frame of the padded largest chunk + 0.70 GB per Mpx above HD + 1 GB; within 0.4 GB at HD.
-- **Resident refit:** with the transformer kept, later chunks run the reference encode on top of
-  it (A/B HD 2 × 145 fp8: chunk 1 peak 40.5 GB, chunk 2 52.2 allocated = 18.2 held + 34.0). So
-  resident need = max(non-resident, T + 1.56 + 0.1088 GB per Mpx·frame + 0.7 + 1), T = held
-  reserved (fp8 21.7, bf16 36.8). Covers 12 cases within 0.4–2.8 GB; in Flame 720p bf16 45.9
-  estimated / 44.7 used, HD 180 fp8 resident 57.9 / 57.0.
-- **MPS** (`mps` flag, decision 65): need = 44.5 + 0.231 GB per Mpx·frame + 1, fitted to the M1
-  runs in `worker/CLAUDE.md`. Free memory on a Mac = min(working set, available RAM), so Auto picks
-  Half or Quarter there. Over-committed Metal swaps instead of raising an OOM; the warning says so.
-  Resident case on MPS: UNVERIFIED. fp16 (68) uses the bf16 model (equal at 720p; HD unmeasured).
-- **Mac precision:** fp8 is refused at Process (MPS has none; 34) but stays in the dropdown (user
-  2026-10-13: explains the difference, keeps stored indexes). **68:** `effectivePrecision()` makes
-  "bf16" "fp16" if `transformer_fp16=1` (cache key, manifest, warning; the worker restarts).
+Moved to `ofx/MEMORY.md`: the preflight and Yes/No warning (56), the VRAM estimate and its
+measurements, MPS memory, weight offload and the Memory dropdown (82), the Disk flag, the simulation.
 
 ## macOS platform layer (decisions 64, 65)
 

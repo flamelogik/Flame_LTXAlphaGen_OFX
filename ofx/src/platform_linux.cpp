@@ -30,6 +30,22 @@ std::string gb(double bytes) {
 
 std::string stagingDir() { return "/dev/shm"; }
 
+HostRam queryHostRam() {
+  HostRam r;
+  std::ifstream in("/proc/meminfo");
+  std::string key;
+  double kb = 0;
+  std::string unit;
+  bool avail = false, total = false;
+  while (in >> key >> kb) {
+    std::getline(in, unit);
+    if (key == "MemAvailable:") r.availableGB = kb / 1048576.0, avail = true;
+    if (key == "MemTotal:") r.totalGB = kb / 1048576.0, total = true;
+  }
+  r.ok = avail && total;
+  return r;
+}
+
 std::string processName(unsigned pid) {
   std::ifstream comm("/proc/" + std::to_string(pid) + "/comm");
   std::string name;

@@ -28,9 +28,9 @@ release is made. User documentation is in [README.md](README.md).
 
 ## Test
 
-- **Unit tests:** `cd build && ctest --output-on-failure` (9 tests, no host or GPU needed).
+- **Unit tests:** `cd build && ctest --output-on-failure` (12 tests, no host or GPU needed).
 - **System test, fast tier** (a Flame-like OFX host drives the real plugin with a dummy worker;
-  about a minute, no GPU, model or Setup): `scripts/maintainer_test.sh --dev`. On macOS pass a
+  a few minutes, no GPU, model or Setup): `scripts/maintainer_test.sh --dev`. On macOS pass a
   python with numpy: `JOB_PYTHON=<python> CMAKE_ARGS=-DWORKER_TEST_PYTHON=<python> scripts/maintainer_test.sh --dev`.
   Run it after every feature or fix, on both platforms if you can.
 - **Full tier** (real model; needs a GPU machine or an Apple Silicon Mac with a completed Setup):
@@ -44,7 +44,9 @@ publishing). On Rocky 9 (container) and macOS arm64 it checks that the tag match
 `LTXAG_VERSION` in `CMakeLists.txt`, builds the release bundle, runs ctest, runs the system
 test's fast tier on a dev build and packages `LTXAlphaGen-<version>-rocky9.tar.gz` and
 `-macos-arm64.tar.gz` with `.sha256` files. If both platforms pass, it publishes a GitHub
-**pre-release**. Hosted runners have no GPU: the real model is only tested by maintainers.
+**pre-release**. Hosted runners have no GPU: the real model is only tested by maintainers. CI is a sanity check, not the gate: it sets `LTXAG_SYSTEST_CI=1`, which leaves out the system-test cases
+that depend on what a real machine already uses (free RAM and GPU memory, the Auto pick on a small card).
+Maintainers run the whole fast tier and the full tier on real machines before a release is promoted.
 
 ## Releases (maintainers)
 
