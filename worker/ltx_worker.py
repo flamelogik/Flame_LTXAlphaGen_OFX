@@ -865,8 +865,18 @@ class Server:
         if not request_matches(req, self.a):
             log.info(f"request needs precision={req.get('precision')} offload={req.get('offload', 'off')} "
                      f"sim_vram_gb={req.get('sim_vram_gb', 0.0)} model_dir={req.get('model_dir')}; restarting")
+            # "exiting" before the reply: a job that starts once this one has its answer must find the
+            # server exiting, not "ready" with a socket about to close (v1.1.0 macOS CI race).
+            self.write_info("exiting", "restart for other settings")
             emit("restart")
             return "restart"
+        leaving = bool(req.get("unload", True))
+
+        def last_line_state() -> None:
+            # Same race for Unload: mark "exiting" before the job's last line (done or error).
+            if leaving:
+                self.write_info("exiting", "unload requested")
+
         self.write_info("busy")
         log.job = req.get("job_id", "-")
         t0 = time.time()
@@ -876,6 +886,7 @@ class Server:
             conv = colour.Converter(req.get("colour", "Bypass"), req.get("ocio_config", ""), req.get("colour_tag", ""))
             self.engine.run(req["in"], [tuple(c) for c in req["chunks"]], req["out_prefix"], conv, emit,
                             int(req.get("seed", SEED_DEFAULT)), req.get("holds"))
+            last_line_state()
             emit("done")
             log.info(f"job done in {time.time() - t0:.1f} s")
         except Cancelled:
@@ -883,6 +894,7 @@ class Server:
         except Exception as exc:  # noqa: BLE001
             kind, msg = classify(exc)
             log.error(f"job failed: {kind} {msg}\n{traceback.format_exc()}")
+            last_line_state()
             try:
                 emit("error", kind, msg)
             except Cancelled:
@@ -892,8 +904,11 @@ class Server:
         finally:
             MemoryFrameSource.frames = None
             log.job = "-"
-            self.write_info("ready")
-        return "unload" if req.get("unload", True) else "ok"
+            if leaving:
+                self.write_info("exiting", "unload requested")
+            else:
+                self.write_info("ready")
+        return "unload" if leaving else "ok"
 
 
 def main() -> int:

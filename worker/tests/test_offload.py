@@ -305,6 +305,62 @@ class JobOffloadTest(unittest.TestCase):
             load2 = next(t for w, p, t in ev if w == "load" and p == ch2.server_pid)
             self.assertLess(exit1, load2)
 
+    def test_next_job_waits_even_when_the_last_line_is_slow(self):
+        # v1.1.0 macOS CI: the server sent "done" before writing "exiting"; a job started in that gap
+        # reused a server about to close its socket and waited 900 s. Now "exiting" comes first.
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"FAKE_DONE_GAP": "0.5"}):
+            ch1, _ = self._resident(root, {"unload": True, "rebuild_transformer": True}, delay="1")
+            ch2, lines = self._resident(root, {"unload": True, "rebuild_transformer": True}, delay="0")
+            self.assertEqual(lines[-1], "done")
+            ev = self._events(root)
+            exit1 = next(t for w, p, t in ev if w == "exit" and p == ch1.server_pid)
+            load2 = next(t for w, p, t in ev if w == "load" and p == ch2.server_pid)
+            self.assertLess(exit1, load2)
+
+    def test_real_server_marks_exiting_before_its_last_line(self):
+        # The real Server.handle (not the fake): with Unload on, and on a restart, worker.sock.json says
+        # "exiting" before the client gets "done" / "restart" (v1.1.0 macOS CI race).
+        events = []
+
+        class Conn:
+            def settimeout(self, _t):
+                pass
+
+            def makefile(self, *_a, **_k):
+                outer = self
+
+                class F:
+                    def readline(self):
+                        return (json.dumps(outer.req) + "\n").encode()
+
+                    def write(self, b):
+                        events.append(("line", b.decode().strip()))
+
+                return F()
+
+        a = types.SimpleNamespace(precision="fp8", model_dir="/m", offload="off", sim_vram_gb=0.0,
+                                  rebuild_transformer=True, serve="/nonexistent/sock")
+        srv = ltx_worker.Server.__new__(ltx_worker.Server)
+        srv.a, srv.engine = a, types.SimpleNamespace(run=lambda *_a, **_k: None, drop_transformer=lambda: None)
+        srv.write_info = lambda state, message="": events.append(("info", state))
+        base = {"precision": "fp8", "model_dir": "/m", "offload": "off", "sim_vram_gb": 0.0,
+                "rebuild_transformer": True, "in": "x", "chunks": [[0, 9]], "out_prefix": "o"}
+        with mock.patch.object(ltx_worker.colour, "Converter", lambda *_a: None):
+            for unload, want_last in ((True, "exiting"), (False, "ready")):
+                events.clear()
+                conn = Conn()
+                conn.req = {**base, "unload": unload}
+                self.assertEqual(srv.handle(conn), "unload" if unload else "ok")
+                i = events.index(("line", "done"))
+                if unload:
+                    self.assertIn(("info", "exiting"), events[:i], events)
+                self.assertEqual(events[-1], ("info", want_last), events)
+            events.clear()
+            conn = Conn()
+            conn.req = {**base, "precision": "bf16"}  # another precision: restart
+            self.assertEqual(srv.handle(conn), "restart")
+            self.assertEqual(events, [("info", "exiting"), ("line", "restart")])
+
     def test_a_server_that_does_not_exit_is_an_error(self):
         import job
 
