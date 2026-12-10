@@ -323,6 +323,7 @@ def pid_alive(pid: int) -> bool:
 
 
 EXIT_WAIT_S = float(os.environ.get("LTXAG_EXIT_WAIT", "120"))  # a replaced server's teardown (tests shorten it)
+STALE_EXITING_S = 600.0  # an "exiting" worker record older than this is left over from a killed worker
 
 
 class ResidentChannel:
@@ -371,6 +372,8 @@ class ResidentChannel:
         with open(self.sock_path + ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)  # one starter at a time (two Process presses)
             info = self._info()
+            if info.get("state") == "exiting" and self._stale_exiting(info):
+                info = {}
             if info.get("pid") and pid_alive(info["pid"]) and info.get("state") == "exiting":
                 log.info(f"resident worker pid {info['pid']} is exiting ({info.get('message', '')}); waiting for it")
                 self._wait_gone(info["pid"])
@@ -420,6 +423,19 @@ class ResidentChannel:
                 s.close()
                 time.sleep(0.3)
         raise RuntimeError("timed out waiting for the resident worker")
+
+    @staticmethod
+    def _stale_exiting(info: dict) -> bool:
+        """An "exiting" record left behind by a worker killed during its exit (PR #4 review): if its pid was
+        reused, waiting for that pid would fail every job for EXIT_WAIT_S. A real exit takes seconds, from a
+        Python process; a record older than STALE_EXITING_S or a pid that isn't Python is stale."""
+        pid, age = info.get("pid"), time.time() - float(info.get("time") or 0)
+        name = oslayer.process_name(pid) if pid else ""
+        if age <= STALE_EXITING_S and "python" in name.lower():
+            return False
+        log.info(f"worker info says pid {pid} is exiting, but the record is {age:.0f} s old and that pid is "
+                 f"{name or 'gone'}: a stale record, ignored")
+        return True
 
     def _wait_gone(self, pid: int) -> None:
         """A replaced or exiting server must be gone before another one loads: its GPU and pinned host

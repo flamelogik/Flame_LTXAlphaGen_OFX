@@ -1196,9 +1196,11 @@ void testMemoryTiers(Ctx& c) {
     CHECK(questions(*in, m) == 1 &&
               q.rfind("This clip may not fit in Fast mode (simulated)\n\nIt needs about ", 0) == 0 &&
               endsWith(q, " GB are free. Balanced needs less and is a bit slower.\n\nSwitch to Balanced and process?\n"
-                          "(Yes = switch and process. No = cancel.)") &&
-              !contains(q, "fp8") && !contains(q, "Auto"),
-          "bf16: Balanced offered, one question, no logic: " + q);
+                          "(Yes = switch, set Precision to fp8 on this node and process. No = cancel.)") &&
+              !contains(q, "Auto"),
+          "bf16: Balanced offered, one question, says Precision changes: " + q);
+    CHECK(contains(log, "for this run (Memory stays Auto); Precision set to fp8 on the node"),
+          "the log says Precision changed");
     CHECK(j.state == "done" && contains(log, "offload=ram"), "Yes: the job runs with RAM offload: " + j.state);
     CHECK(in->getInt("memoryTier") == 0 && in->getInt("precision") == 1, "Yes: node stays Auto, Precision fp8");
   }

@@ -32,7 +32,8 @@ def main() -> int:
     def info(state: str) -> None:
         tmp = f"{info_path}.tmp{os.getpid()}"
         with open(tmp, "w") as f:
-            json.dump({"pid": os.getpid(), "precision": a.precision, "state": state, "vram_gb": 1.0}, f)
+            json.dump({"pid": os.getpid(), "precision": a.precision, "state": state, "time": time.time(),
+                       "vram_gb": 1.0}, f)
         os.replace(tmp, info_path)
 
     note("start")

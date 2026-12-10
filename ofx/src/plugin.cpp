@@ -1372,7 +1372,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
                             fmtGB(need) + " GB; " + fmtGB(available) + " GB are free. " + altName +
                             " needs less and is a bit slower.";
           if (altOff == Offload::Disk) msg += " " + altName + " reads the model from disk: " + diskSlow + ".";
-          msg += "\n\nSwitch to " + altName + " and process?\n(Yes = switch and process. No = cancel.)";
+          // Offloading runs fp8 and Precision is in the cache key, so Yes sets the node's Precision: say so
+          // when it changes (PR #4 review).
+          msg += "\n\nSwitch to " + altName + " and process?\n(Yes = switch" +
+                 (prec == 0 ? std::string(", set Precision to fp8 on this node") : std::string()) +
+                 " and process. No = cancel.)";
           const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
           LOGI("preflight: memory tier offered, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
           if (reply == OFX::Message::eMessageReplyYes) {
@@ -1571,8 +1575,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
     if (pf == Preflight::SwitchTier) {
       // Decision 82: the user said Yes to an offloading tier. The node shows it (an explicit tier on the
       // node, Auto stays Auto; Precision fp8), so render's cache key and later runs match this one.
-      LOGI("process: the user chose memory %s%s; planning again", kMemoryTierNames[int(switchTo)],
-           nodeTier == MemoryTier::Auto ? " for this run (node stays Auto)" : " for this node");
+      LOGI("process: the user chose memory %s%s%s; planning again", kMemoryTierNames[int(switchTo)],
+           nodeTier == MemoryTier::Auto ? " for this run (Memory stays Auto)" : " for this node",
+           prec == 0 ? "; Precision set to fp8 on the node" : "");
       if (nodeTier != MemoryTier::Auto) memory_->setValue(int(switchTo));
       setPrecisionIfChanged(1);
       refreshSetupUi();
@@ -2261,7 +2266,8 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
                                 "computer's RAM (about 27 GB, 34 GB while loading) and stream to the GPU; "
                                 "large chunks, nearly as fast. Low Memory: as Balanced, for 8-16 GB cards: "
                                 "short chunks, and the weights leave the GPU while a chunk is decoded "
-                                "if the decode needs the room. Balanced and Low Memory set Precision to fp8.");
+                                "if the decode needs the room. Balanced and Low Memory set Precision to fp8; "
+                                "it stays fp8 when you switch back to Fast.");
     for (const char* o : kMemoryTierNames) mem->appendOption(o);
     mem->setDefault(int(MemoryTier::Auto));
     mem->setEvaluateOnChange(false);

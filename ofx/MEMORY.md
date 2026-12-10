@@ -180,7 +180,8 @@ Unload GPU; `ofx/CLAUDE.md` 37/52):
   before processing" and a one-line bullet each; then "Start processing anyway?" / "(Yes = start. No =
   cancel.)". The offer: "This clip may not fit in <Mode> mode" / need, free, "<Alt> needs less and is a bit
   slower." (+ the disk time if Alt reads from disk) / "Switch to <Alt> and process?" / "(Yes = switch and
-  process. No = cancel.)"; it stands alone (only without offload) and after its Yes the re-planned preflight
+  process. No = cancel.)" (a bf16 node: "(Yes = switch, set Precision to fp8 on this node and process. ...)",
+  PR #4 review: Yes changes the node's Precision for good); it stands alone (only without offload) and after its Yes the re-planned preflight
   does not ask again (`agreed`, logged). OFX cannot relabel Flame's Yes/No (`sendMessage` has no labels,
   ofxsImageEffect.h:1053). With the simulation on, the headline ends "(simulated)". No (abort) returns silently.
 - **Worker OOM priority:** the worker writes 1000 to `/proc/self/oom_score_adj` at start (`oslayer.prefer_oom_kill`,

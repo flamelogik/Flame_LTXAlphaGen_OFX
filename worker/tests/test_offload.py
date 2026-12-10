@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -312,6 +313,37 @@ class JobOffloadTest(unittest.TestCase):
             with mock.patch.object(job, "EXIT_WAIT_S", 1.0), self.assertRaises(RuntimeError) as err:
                 self._resident(root, {"unload": True, "rebuild_transformer": True})
             self.assertIn("did not exit", str(err.exception))
+
+    def test_stale_exiting_record_is_ignored(self):
+        # PR #4 review: a worker killed during its exit leaves "exiting" in the info file; if its pid is
+        # reused, the next job must not wait EXIT_WAIT_S for that pid and fail.
+        import job
+
+        now = time.time()
+        me = os.getpid()  # alive and a Python process: stands in for the real exiting worker
+        with mock.patch.object(job.oslayer, "process_name", return_value="bash"):
+            self.assertTrue(job.ResidentChannel._stale_exiting({"pid": me, "state": "exiting", "time": now}))
+        with mock.patch.object(job.oslayer, "process_name", return_value="python3"):
+            self.assertTrue(job.ResidentChannel._stale_exiting(
+                {"pid": me, "state": "exiting", "time": now - job.STALE_EXITING_S - 1}))
+            self.assertFalse(job.ResidentChannel._stale_exiting({"pid": me, "state": "exiting", "time": now}))
+
+    def test_job_starts_past_a_stale_exiting_record(self):
+        import job
+
+        with tempfile.TemporaryDirectory() as root:
+            run = os.path.join(root, "run")
+            os.makedirs(run)
+            sleeper = subprocess.Popen(["sleep", "30"])  # the reused pid: alive, not Python
+            try:
+                with open(os.path.join(run, "worker.sock.json"), "w") as f:
+                    json.dump({"pid": sleeper.pid, "state": "exiting", "time": time.time()}, f)
+                with mock.patch.object(job, "EXIT_WAIT_S", 2.0):
+                    _, lines = self._resident(root, {"unload": True, "rebuild_transformer": True})
+                self.assertEqual(lines[-1], "done")
+            finally:
+                sleeper.kill()
+                sleeper.wait()
 
     def test_csv_marks_offload_runs(self):
         import job
