@@ -427,15 +427,21 @@ class ResidentChannel:
     @staticmethod
     def _stale_exiting(info: dict) -> bool:
         """An "exiting" record left behind by a worker killed during its exit (PR #4 review): if its pid was
-        reused, waiting for that pid would fail every job for EXIT_WAIT_S. A real exit takes seconds, from a
-        Python process; a record older than STALE_EXITING_S or a pid that isn't Python is stale."""
+        reused, waiting for that pid would fail every job for EXIT_WAIT_S. Stale = older than STALE_EXITING_S,
+        or the pid now runs a program other than the one the worker recorded ("name"). A wrong "stale" is
+        worse than a wait (a second server next to an exiting one), so when the name can't be compared the
+        record is trusted."""
         pid, age = info.get("pid"), time.time() - float(info.get("time") or 0)
-        name = oslayer.process_name(pid) if pid else ""
-        if age <= STALE_EXITING_S and "python" in name.lower():
-            return False
-        log.info(f"worker info says pid {pid} is exiting, but the record is {age:.0f} s old and that pid is "
-                 f"{name or 'gone'}: a stale record, ignored")
-        return True
+        if age > STALE_EXITING_S:
+            log.info(f"worker info says pid {pid} is exiting, but the record is {age:.0f} s old: stale, ignored")
+            return True
+        recorded = info.get("name") or ""
+        now = oslayer.process_name(pid) if pid else ""
+        if recorded and now and now != recorded:
+            log.info(f"worker info says pid {pid} ({recorded}) is exiting, but that pid is now {now}: "
+                     "a reused pid, the record is stale and ignored")
+            return True
+        return False
 
     def _wait_gone(self, pid: int) -> None:
         """A replaced or exiting server must be gone before another one loads: its GPU and pinned host

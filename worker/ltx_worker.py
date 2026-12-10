@@ -744,6 +744,7 @@ class Server:
         info = {"pid": os.getpid(), "precision": self.a.precision, "model_dir": self.a.model_dir,
                 "offload": self.a.offload, "sim_vram_gb": self.a.sim_vram_gb,
                 "state": state, "message": message, "time": time.time(),
+                "name": oslayer.process_name(os.getpid()),  # job.py tells a reused pid by it
                 "vram_gb": round(self.engine.vram_gb(), 2) if self.engine else 0.0,
                 "rss_gb": round(host_rss_gb(), 2)}  # the plugin's RAM preflight counts it as available (82)
         tmp = f"{self.info_path}.tmp{os.getpid()}"
