@@ -50,7 +50,8 @@ Maintainers run the whole fast tier and the full tier on real machines before a 
 
 ## Releases (maintainers)
 
-1. Bump `LTXAG_VERSION` in `CMakeLists.txt` (and its history comment), commit, then tag and push:
+1. Bump `LTXAG_VERSION` in `CMakeLists.txt` (and its history comment), add the release to
+   `CHANGELOG.md` (user-facing changes, newest first), commit, then tag and push:
    `git tag -a v0.2.2 -m "v0.2.2" && git push origin v0.2.2`.
 2. Wait for the release workflow; it creates the pre-release `v0.2.2`.
 3. On a Linux GPU machine and on an Apple Silicon Mac (each with Setup completed for your user,
