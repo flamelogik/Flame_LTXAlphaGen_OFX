@@ -136,9 +136,13 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 ## Resident worker (decisions 11/19/33/55)
 
 - `ltx_worker.py --serve ~/.cache/ltx-alphagen/run/worker.sock`, plus `worker.sock.json` `{pid,
-  precision, model_dir, state loading|ready|busy|failed|exiting, time, vram_gb}`; stdout/stderr to
-  `run/worker.out`. An `exiting` record older than 10 min, or whose pid is no longer a Python process, is stale (a worker
-  killed during its exit, pid reused) and ignored; otherwise a job waits for that pid (PR #4 review). One job per connection, sequentially. Another precision or model_dir → `restart`
+  precision, model_dir, state loading|ready|busy|failed|exiting, time, name, vram_gb}`; stdout/stderr to
+  `run/worker.out`. An `exiting` record older than 10 min, or whose pid now runs another program than the `name` the
+  worker recorded, is stale (a worker killed during its exit, pid reused) and ignored; otherwise a job waits
+  for that pid (PR #4 review). A wrong "stale" starts a second server next to an exiting one, so an
+  unreadable or unrecorded name trusts the record. **The server writes `exiting` before its last line**
+  (`done`/`error` with Unload on, `restart`): it used to send `done` first, and a job started in that gap
+  reused a server about to close its socket (v1.1.0 macOS CI: 900 s wait; in Flame a failed job). One job per connection, sequentially. Another precision or model_dir → `restart`
   (it exits; the client waits for its pid to be gone, then starts a matching one: `MEMORY.md`).
 - Exits after a job with `unload: true`, after **5 min idle** (33; `$LTXAG_IDLE_TIMEOUT` for
   tests), or when `flame_pid` dies.

@@ -51,11 +51,17 @@ def main() -> int:
             f = conn.makefile("rwb", buffering=0)
             req = json.loads(f.readline().decode() or "{}")
             if bool(req.get("rebuild_transformer", a.rebuild_transformer)) != a.rebuild_transformer:
+                info("exiting")  # before the reply, as the real server does
                 f.write(b"restart\n")
                 break
             f.write(b"info fake job\n")
+            leaving = req.get("unload", True)
+            if leaving:
+                info("exiting")  # before "done", as the real server does
+            if os.environ.get("FAKE_DONE_GAP"):
+                time.sleep(float(os.environ["FAKE_DONE_GAP"]))  # a slow machine (macOS CI): widen the gap
             f.write(b"done\n")
-            if req.get("unload", True):
+            if leaving:
                 break
     srv.close()
     info("exiting")
