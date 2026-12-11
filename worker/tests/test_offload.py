@@ -274,6 +274,14 @@ class JobOffloadTest(unittest.TestCase):
         return ch, lines
 
     @staticmethod
+    def _wait_exited(*channels):
+        # A server that exits after the job still writes its last log line and removes its files: wait
+        # for it before the temporary folder goes (macOS: "Directory not empty" otherwise).
+        for ch in channels:
+            if ch.proc is not None:
+                ch.proc.wait(timeout=30)
+
+    @staticmethod
     def _events(root):
         with open(os.path.join(root, "fake.log")) as f:
             return [(w, int(p), float(t)) for w, p, t in (line.split() for line in f)]
@@ -287,6 +295,7 @@ class JobOffloadTest(unittest.TestCase):
             self.assertEqual(lines[-1], "done")
             ch2, lines = self._resident(root, {"unload": True, "rebuild_transformer": True})
             self.assertEqual(lines[-1], "done")
+            self._wait_exited(ch1, ch2)
             ev = self._events(root)
             first, second = ch1.server_pid, ch2.server_pid
             self.assertNotEqual(first, second)
@@ -300,6 +309,7 @@ class JobOffloadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             ch1, _ = self._resident(root, {"unload": True, "rebuild_transformer": True}, delay="2")
             ch2, _ = self._resident(root, {"unload": True, "rebuild_transformer": True}, delay="0")
+            self._wait_exited(ch1, ch2)
             ev = self._events(root)
             exit1 = next(t for w, p, t in ev if w == "exit" and p == ch1.server_pid)
             load2 = next(t for w, p, t in ev if w == "load" and p == ch2.server_pid)
@@ -312,6 +322,7 @@ class JobOffloadTest(unittest.TestCase):
             ch1, _ = self._resident(root, {"unload": True, "rebuild_transformer": True}, delay="1")
             ch2, lines = self._resident(root, {"unload": True, "rebuild_transformer": True}, delay="0")
             self.assertEqual(lines[-1], "done")
+            self._wait_exited(ch1, ch2)
             ev = self._events(root)
             exit1 = next(t for w, p, t in ev if w == "exit" and p == ch1.server_pid)
             load2 = next(t for w, p, t in ev if w == "load" and p == ch2.server_pid)
