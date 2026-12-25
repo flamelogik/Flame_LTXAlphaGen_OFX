@@ -63,6 +63,13 @@ if [ "$SUFFIX" = rocky9 ]; then
   echo "glibc needed: $GLIBC; libstdc++ needed: $(objdump -T "$BIN" | grep -o 'GLIBCXX_[0-9.]*' | sort -V | tail -1)"
   [ "$(printf '%s\n' "$GLIBC" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ] ||
     { echo "$GLIBC is newer than Rocky 9's GLIBC_2.34: Flame can't load this; build on Rocky 9" >&2; exit 1; }
+  # The headless CLI (cli/CLAUDE.md) ships in the bundle and must run on Rocky 9 too.
+  CLI="$BUILD/LTXAlphaGen.ofx.bundle/Contents/Resources/bin/ltxag-run"
+  [ -x "$CLI" ] || { echo "the bundle has no Resources/bin/ltxag-run" >&2; exit 1; }
+  CLI_GLIBC=$(objdump -T "$CLI" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)
+  echo "ltxag-run glibc needed: $CLI_GLIBC"
+  [ "$(printf '%s\n' "$CLI_GLIBC" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ] ||
+    { echo "ltxag-run needs $CLI_GLIBC, newer than Rocky 9's GLIBC_2.34; build on Rocky 9" >&2; exit 1; }
 else
   echo "binary: $(file "$BIN" | cut -d: -f2)"
   # The bundle must load on macOS 15 (CMakeLists.txt pins it); a build that says more is refused.

@@ -4,8 +4,9 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 
 ## Source files
 
-- `src/plugin.cpp`: the effect (params, layout, gate, preflight, Process, render, defaults,
-  Collect Logs, job and setup watchers). `chunk_plan.*`: planner, crossfade weights, Chunk Size
+- `src/plugin.cpp`: the effect (params, layout, gate, preflight dialogs, Process, render, defaults,
+  Collect Logs, job and setup watchers). `run_plan.*` (decision 83): the planning, preflight checks, ROI,
+  staging rows and manifest, shared with the `ltxag-run` CLI (`cli/`). `chunk_plan.*`: planner, crossfade weights, Chunk Size
   table, Auto hold plan (75). `motion.*`: motion per staged frame (75, pure). `roi.*`: ROI scan
   and box math (pure). `cache.*`: keys, reads (mtime refresh), pending
   markers, purges, age+LRU sweep, stale staging sweep.

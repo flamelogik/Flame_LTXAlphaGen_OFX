@@ -1,0 +1,397 @@
+"""ltxag-run end to end with the dummy worker (cli/CLAUDE.md). ctest `cli` sets:
+  LTXAG_RUN             the bundle's Contents/Resources/bin/ltxag-run
+  LTXAG_TEST_JOB_PYTHON a python with numpy (job.py and the export run under it)
+GPU and host memory are fixed with $LTXAG_TEST_VRAM_GB / $LTXAG_TEST_RAM_GB, so the plan is the same on
+any machine.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zlib
+
+import numpy as np
+
+RUN = os.environ.get("LTXAG_RUN", "")
+PY = os.environ.get("LTXAG_TEST_JOB_PYTHON", sys.executable)
+RESOURCES = os.path.dirname(os.path.dirname(RUN))
+sys.path.insert(0, os.path.join(RESOURCES, "worker"))
+ESTIMATE_KEYS = {"plan", "need_gb", "available_gb", "fits", "ram_need_gb"}
+
+
+def slurp(path: str, mode: str = "rb"):
+    with open(path, mode) as f:
+        return f.read()
+
+
+def write_ltxa(path: str, w: int, h: int, n: int, c: int, speed: int = 3) -> np.ndarray:
+    yy, xx = np.mgrid[0:h, 0:w]
+    a = np.zeros((n, h, w, c), np.float16)
+    for f in range(n):
+        disc = ((xx - (w // 6 + speed * f)) ** 2 + (yy - h // 2) ** 2 < (h // 9) ** 2).astype(np.float32)
+        a[f, ..., 0] = 0.2 + 0.6 * disc
+        a[f, ..., 1] = 0.3 + 0.5 * disc
+        a[f, ..., 2] = 0.1
+        if c == 4:
+            a[f, ..., 3] = disc
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<4sIIIII", b"LTXA", 1, w, h, n, c))
+        a.tofile(fh)
+    return a
+
+
+def read_png16(path: str) -> np.ndarray:
+    data = slurp(path)
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, idat, w = 8, b"", 0
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        assert zlib.crc32(kind + body) & 0xFFFFFFFF == struct.unpack(">I", data[pos + 8 + n:pos + 12 + n])[0]
+        if kind == b"IHDR":
+            w, h, depth, ctype = struct.unpack(">IIBB", body[:10])
+            assert (depth, ctype) == (16, 0)
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw = np.frombuffer(zlib.decompress(idat), np.uint8).reshape(h, 1 + 2 * w)
+    assert (raw[:, 0] == 0).all()
+    return raw[:, 1:].copy().view(">u2").astype(np.float32) / 65535.0
+
+
+def read_exr_a(path: str) -> np.ndarray:
+    """Just enough OpenEXR for our own files: a scanline header, channel A half, no compression."""
+    data = slurp(path)
+    magic, version = struct.unpack("<ii", data[:8])
+    assert (magic, version) == (20000630, 2)
+    pos, attrs = 8, {}
+    while data[pos] != 0:
+        name_end = data.index(b"\0", pos)
+        type_end = data.index(b"\0", name_end + 1)
+        size = struct.unpack("<i", data[type_end + 1:type_end + 5])[0]
+        attrs[data[pos:name_end].decode()] = data[type_end + 5:type_end + 5 + size]
+        pos = type_end + 5 + size
+    pos += 1
+    assert attrs["compression"] == b"\0" and attrs["channels"].startswith(b"A\0")
+    x0, y0, x1, y1 = struct.unpack("<iiii", attrs["dataWindow"])
+    w, h = x1 - x0 + 1, y1 - y0 + 1
+    offsets = struct.unpack(f"<{h}Q", data[pos:pos + 8 * h])
+    out = np.zeros((h, w), np.float32)
+    for y, off in enumerate(offsets):
+        ly, size = struct.unpack("<ii", data[off:off + 8])
+        assert ly == y and size == 2 * w
+        out[y] = np.frombuffer(data[off + 8:off + 8 + size], "<f2")
+    return out
+
+
+def read_matte(path: str) -> np.ndarray:
+    data = slurp(path)
+    magic, _, w, h, n, c = struct.unpack("<4sIIIII", data[:24])
+    assert magic == b"LTXM" and (n, c) == (1, 1)
+    return np.frombuffer(data[24:], "<f2").reshape(h, w).astype(np.float32)
+
+
+def dummy_matte(frames: np.ndarray, box) -> np.ndarray:
+    """What the dummy worker gives for the staged crop (its luminance), pasted into the full frame."""
+    x, y, w, h = box
+    crop = frames[:, y:y + h, x:x + w, :3].astype(np.float32)
+    luma = np.clip(crop[..., 0] * 0.2126 + crop[..., 1] * 0.7152 + crop[..., 2] * 0.0722, 0, 1)
+    full = np.zeros(frames.shape[:3], np.float32)
+    full[:, y:y + h, x:x + w] = luma.astype(np.float16).astype(np.float32)
+    return full
+
+
+def descendants_alive(state: str) -> list[str]:
+    """Processes whose command line mentions this test's state folder (job.py, workers, servers)."""
+    found = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
+            with open(f"/proc/{pid}/stat") as f:
+                st = f.read().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            continue
+        if state in cmd and st != "Z":
+            found.append(f"{pid}: {cmd}")
+    return found
+
+
+@unittest.skipUnless(RUN and os.path.exists(RUN), "LTXAG_RUN not set (run through ctest)")
+class CliTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ltxag-cli-")
+        self.dir = self.tmp.name
+        self.state = os.path.join(self.dir, "state")
+        self.out = os.path.join(self.dir, "out")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("LTXAG_SIM", "LTXAG_OFFLOAD"))}
+        self.env.update(LTXAG_TEST_VRAM_GB="40,48", LTXAG_TEST_RAM_GB="100,128")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_cli(self, *args: str, env: dict | None = None, timeout: float = 120) -> tuple[int, list[str], str]:
+        p = subprocess.run([RUN, *args], capture_output=True, text=True, env=env or self.env, timeout=timeout)
+        return p.returncode, p.stdout.splitlines(), p.stderr
+
+    def job_args(self, inp: str, *extra: str) -> list[str]:
+        return ["--state-dir", self.state, "--in", inp, "--out", self.out, "--name", "m", "--first", "1001",
+                "--dummy", "--dummy-seconds", "0.3", "--job-python", PY, *extra]
+
+    # -- arguments --
+
+    def test_help_and_version(self) -> None:
+        rc, out, _ = self.run_cli("--help")
+        self.assertEqual(rc, 0)
+        text = "\n".join(out)
+        for opt in ("--state-dir", "--in", "--first", "--out", "--name", "--overwrite", "--colour", "--colour-tag",
+                    "--precision", "--chunk", "--merge", "--hold", "--roi", "--roi-margin", "--black-out", "--limit",
+                    "--seed", "--memory", "--format", "--result", "--estimate", "--config", "--model-dir",
+                    "--ltx-python", "--embeddings"):
+            self.assertIn(opt, text)
+        rc, out, _ = self.run_cli("--version")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out[0].startswith("ltxag-run "))
+
+    def test_usage_errors(self) -> None:
+        inp = os.path.join(self.dir, "in.ltxa")
+        write_ltxa(inp, 64, 48, 3, 3)
+        for args in (["--bogus"], ["--in", inp, "--out", self.out, "--name", "m"],
+                     ["--state-dir", "relative/state", "--in", inp, "--out", self.out, "--name", "m"],
+                     self.job_args(inp, "--hold", "3"), self.job_args(inp, "--memory", "low", "--precision", "bf16"),
+                     self.job_args(inp, "--chunk", "tiny"), ["--estimate", "--width", "100"],
+                     self.job_args(inp, "--black-out"), self.job_args(inp, "--roi", "10,10,1000,10")):
+            rc, out, _ = self.run_cli(*args)
+            self.assertEqual(rc, 2, args)
+            self.assertTrue(any(line.startswith("ltxag error ") for line in out), args)
+
+    def test_bad_input(self) -> None:
+        bad = os.path.join(self.dir, "bad.ltxa")
+        with open(bad, "wb") as f:
+            f.write(struct.pack("<4sIIIII", b"LTXA", 1, 64, 48, 3, 3) + b"\0" * 10)
+        rc, out, _ = self.run_cli(*self.job_args(bad))
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(out[-1])["state"], "failed")
+
+    # -- estimate --
+
+    def test_estimate_keys(self) -> None:
+        rc, out, _ = self.run_cli("--estimate", "--width", "1920", "--height", "1080", "--frames", "200")
+        self.assertEqual(rc, 0)
+        e = json.loads(out[-1])
+        self.assertEqual(set(e), ESTIMATE_KEYS)
+        self.assertTrue(e["fits"])
+        self.assertEqual(e["plan"]["memory"], "fast")
+        env = dict(self.env, LTXAG_TEST_VRAM_GB="20,24")
+        rc, out, _ = self.run_cli("--estimate", "--width", "1920", "--height", "1080", "--frames", "145",
+                                  "--precision", "bf16", "--hold", "1", "--memory", "fast", env=env)
+        e = json.loads(out[-1])
+        self.assertEqual(set(e), ESTIMATE_KEYS)
+        self.assertFalse(e["fits"])
+        self.assertGreater(e["need_gb"], e["available_gb"])
+
+    def real_setup(self) -> list[str]:
+        """A config as Setup writes it, with the fake resident server instead of ltx_worker.py."""
+        models = os.path.join(self.dir, "models")
+        os.makedirs(os.path.join(models, "diffusion_models"))
+        emb = os.path.join(self.dir, "prompt-empty.safetensors")
+        with open(emb, "w") as f:
+            f.write("x")
+        h = 1469598103934665603
+        for b in slurp(os.path.join(RESOURCES, "licence.txt")):
+            h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        cfg = os.path.join(self.dir, "config.conf")
+        with open(cfg, "w") as f:
+            f.write(f"model_dir={models}\nltx_python={PY}\nlicence_accepted=2026-12-25\nlicence_hash={h:016x}\n"
+                    "models_ready=2026-12-25\n")
+        self.env.update(LTXAG_TEST_WORKER=os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_server.py"),
+                        FAKE_WORKER_DIR=os.path.join(RESOURCES, "worker"))
+        return ["--config", cfg, "--embeddings", emb]
+
+    def test_real_path_resident(self) -> None:
+        """The real-worker wiring with a fake resident server: socket in the state folder, Unload at the end,
+        no process left; the licence gate as in a release build."""
+        inp = os.path.join(self.dir, "in.ltxa")
+        frames = write_ltxa(inp, 200, 120, 12, 3)
+        setup = self.real_setup()
+        args = [a for a in self.job_args(inp, *setup, "--hold", "1") if a != "--dummy"]
+        rc, out, err = self.run_cli(*args)
+        self.assertEqual(rc, 0, err + "\n".join(out))
+        rec = json.loads(out[-1])
+        self.assertEqual(rec["state"], "done")
+        self.assertEqual(rec["settings"]["worker"], "ltx")
+        self.assertIsNotNone(rec["gpu"]["vram_peak_gb"])
+        np.testing.assert_allclose(read_matte(os.path.join(self.out, "m.1004.matte")),
+                                   dummy_matte(frames, (0, 0, 200, 120))[3], atol=1e-3)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "run", "worker.out")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "run", "worker.sock.json")))
+        self.assertEqual(descendants_alive(self.state), [])
+        # Licence gate: a changed hash refuses as a usage/setup error.
+        cfg = setup[1]
+        with open(cfg, "a") as f:
+            f.write("licence_hash=0000000000000000\n")
+        rc, out, _ = self.run_cli(*args, "--overwrite")
+        self.assertEqual(rc, 2)
+        self.assertTrue(any(line.startswith("ltxag error setup") for line in out))
+
+    def test_sigterm_resident(self) -> None:
+        """SIGTERM while the resident server (own session, started by job.py) works: nothing survives."""
+        inp = os.path.join(self.dir, "in.ltxa")
+        write_ltxa(inp, 128, 96, 60, 3)
+        setup = self.real_setup()
+        env = dict(self.env, FAKE_STEP_S="5")
+        args = [a for a in self.job_args(inp, *setup, "--hold", "1", "--chunk", "quarter") if a != "--dummy"]
+        p = subprocess.Popen([RUN, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        info = os.path.join(self.state, "run", "worker.sock.json")
+        deadline = time.time() + 30
+        while time.time() < deadline and not os.path.exists(info):
+            time.sleep(0.1)
+        time.sleep(1.0)
+        rec = json.loads(slurp(info, "r"))
+        self.assertEqual(rec["home"], os.path.join(self.state, "home"))  # children never see the caller's HOME
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 143)
+        self.assertEqual(json.loads(out.splitlines()[-1])["state"], "cancelled")
+        self.assertEqual(descendants_alive(self.state), [])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(rec["pid"], 0)
+        self.assertEqual(os.listdir(self.out), [])
+
+    # -- runs --
+
+    def test_dummy_run_matte(self) -> None:
+        inp = os.path.join(self.dir, "in.ltxa")
+        frames = write_ltxa(inp, 640, 360, 40, 4)
+        result = os.path.join(self.dir, "r.json")
+        rc, out, err = self.run_cli(*self.job_args(inp, "--result", result, "--hold", "1"))
+        self.assertEqual(rc, 0, err)
+        rec = json.loads(out[-1])
+        self.assertEqual(rec, json.loads(slurp(result, "r")))
+        self.assertEqual(rec["state"], "done")
+        self.assertEqual(rec["input_sha256"], hashlib.sha256(slurp(inp)).hexdigest())
+        self.assertEqual((rec["plate_first"], rec["plate_last"]), (1001, 1040))
+        self.assertEqual(rec["chunks"], [[0, 40, 1]])
+        self.assertEqual(rec["settings"]["memory"], "fast")
+        self.assertEqual(rec["empty_frames"], [])
+        box = rec["roi"]
+        self.assertEqual(box[2] % 32, 0)
+        self.assertTrue(out[0].startswith("ltxag plan chunks=1 frames=40 roi="))
+        kinds = {line.split()[1] for line in out[:-1]}
+        self.assertTrue({"plan", "stage", "step", "chunk_done"} <= kinds, kinds)
+        self.assertIn("ltxag chunk_done 0 40/40", out)
+        want = dummy_matte(frames, box)
+        for f in (0, 17, 39):
+            got = read_matte(os.path.join(self.out, f"m.{1001 + f:04d}.matte"))
+            np.testing.assert_allclose(got, want[f], atol=1e-3)
+        self.assertEqual(sorted(os.listdir(self.out)), [f"m.{1001 + f:04d}.matte" for f in range(40)])
+        self.assertEqual(os.listdir(os.path.join(self.state, "staging")), [])
+        self.assertEqual(os.listdir(os.path.join(self.state, "cache")), [])
+        self.assertTrue(os.path.getsize(os.path.join(self.state, "logs", "ltx-alphagen.log")) > 0)
+        self.assertEqual(descendants_alive(self.state), [])
+
+    def test_formats_and_limit(self) -> None:
+        inp = os.path.join(self.dir, "in.ltxa")
+        frames = write_ltxa(inp, 320, 200, 9, 4)
+        rc, out, err = self.run_cli(*self.job_args(inp, "--format", "png16", "--limit", "--hold", "1"))
+        self.assertEqual(rc, 0, err)
+        box = json.loads(out[-1])["roi"]
+        want = dummy_matte(frames, box) * frames[..., 3].astype(np.float32)
+        np.testing.assert_allclose(read_png16(os.path.join(self.out, "m.1005.png")), want[4], atol=2e-3)
+        rc, out, err = self.run_cli(*self.job_args(inp, "--format", "exr", "--roi", "none", "--hold", "1"))
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(json.loads(out[-1])["roi"])
+        want = dummy_matte(frames, (0, 0, 320, 200))
+        np.testing.assert_allclose(read_exr_a(os.path.join(self.out, "m.1003.exr")), want[2], atol=1e-3)
+
+    def test_overwrite_refused(self) -> None:
+        inp = os.path.join(self.dir, "in.ltxa")
+        write_ltxa(inp, 64, 48, 3, 3)
+        os.makedirs(self.out)
+        keep = os.path.join(self.out, "m.1002.matte")
+        with open(keep, "w") as f:
+            f.write("old")
+        rc, out, _ = self.run_cli(*self.job_args(inp))
+        self.assertEqual(rc, 4)
+        self.assertEqual(slurp(keep, "r"), "old")
+        self.assertEqual(os.listdir(self.out), ["m.1002.matte"])
+        self.assertTrue(any(line.startswith("ltxag error exists") for line in out))
+        rc, out, err = self.run_cli(*self.job_args(inp, "--overwrite"))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(os.listdir(self.out)), 3)
+
+    def test_refused_memory(self) -> None:
+        inp = os.path.join(self.dir, "in.ltxa")
+        write_ltxa(inp, 64, 48, 3, 3)
+        env = dict(self.env, LTXAG_TEST_VRAM_GB="6,8")
+        rc, out, _ = self.run_cli(*self.job_args(inp, "--memory", "fast", "--precision", "bf16"), env=env)
+        self.assertEqual(rc, 3)
+        rec = json.loads(out[-1])
+        self.assertEqual(rec["state"], "refused")
+        self.assertIn("GPU memory", rec["message"])
+        self.assertFalse(os.path.exists(self.out) and os.listdir(self.out))
+
+    def test_worker_failure(self) -> None:
+        inp = os.path.join(self.dir, "in.ltxa")
+        write_ltxa(inp, 64, 48, 3, 3)
+        rc, out, _ = self.run_cli(*self.job_args(inp, "--dummy-simulate", "oom"))
+        self.assertEqual(rc, 1)
+        self.assertTrue(any(line.startswith("ltxag error oom") for line in out), out)
+        self.assertEqual(json.loads(out[-1])["state"], "failed")
+        self.assertEqual(os.listdir(self.out), [])
+
+    def test_home_not_used(self) -> None:
+        """Every path comes from the flags or the state folder: a missing or unreadable HOME works, and an
+        empty one stays empty (nothing is read or written there, by the CLI or its children)."""
+        inp = os.path.join(self.dir, "in.ltxa")
+        write_ltxa(inp, 64, 48, 3, 4)
+        unreadable = os.path.join(self.dir, "noread")
+        os.makedirs(unreadable)
+        os.chmod(unreadable, 0)
+        empty = os.path.join(self.dir, "emptyhome")
+        os.makedirs(empty)
+        try:
+            for home in ("/nonexistent/home", unreadable, empty):
+                env = dict(self.env, HOME=home)
+                rc, out, err = self.run_cli(*self.job_args(inp, "--overwrite"), env=env)
+                self.assertEqual(rc, 0, (home, err))
+            self.assertEqual(os.listdir(empty), [])
+        finally:
+            os.chmod(unreadable, 0o755)
+
+    def test_sigterm_leaves_nothing(self) -> None:
+        inp = os.path.join(self.dir, "in.ltxa")
+        write_ltxa(inp, 128, 96, 60, 3)
+        p = subprocess.Popen([RUN, *self.job_args(inp, "--dummy-seconds", "60", "--chunk", "quarter", "--hold", "1")],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+        deadline = time.time() + 30
+        while time.time() < deadline:  # wait until the dummy worker runs
+            if any("dummy_worker.py" in d for d in descendants_alive(self.state)):
+                break
+            time.sleep(0.1)
+        self.assertTrue(any("dummy_worker.py" in d for d in descendants_alive(self.state)))
+        time.sleep(0.5)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 143)
+        rec = json.loads(out.splitlines()[-1])
+        self.assertEqual(rec["state"], "cancelled")
+        self.assertEqual(descendants_alive(self.state), [])
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertEqual(os.listdir(os.path.join(self.state, "staging")), [])
+        self.assertEqual(os.listdir(os.path.join(self.state, "cache")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

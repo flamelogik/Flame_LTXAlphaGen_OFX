@@ -12,6 +12,7 @@ using UserConfig = std::map<std::string, std::string>;
 
 std::string userConfigPath();
 UserConfig loadUserConfig();
+UserConfig loadUserConfigFrom(const std::string& path);  // the same format, any file (the CLI's --config)
 bool saveUserConfig(const UserConfig& cfg);  // atomic replace
 
 }  // namespace ltxag

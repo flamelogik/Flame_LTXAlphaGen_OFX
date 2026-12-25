@@ -13,9 +13,11 @@ std::string userConfigPath() {
   return std::string(home ? home : "/tmp") + "/.config/ltx-alphagen/config.conf";
 }
 
-UserConfig loadUserConfig() {
+UserConfig loadUserConfig() { return loadUserConfigFrom(userConfigPath()); }
+
+UserConfig loadUserConfigFrom(const std::string& path) {
   UserConfig cfg;
-  std::ifstream in(userConfigPath());
+  std::ifstream in(path);
   std::string line;
   while (std::getline(in, line)) {
     if (line.empty() || line[0] == '#') continue;
