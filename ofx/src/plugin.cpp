@@ -1731,10 +1731,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
       std::lock_guard<std::mutex> lock(jobMutex_);
       lastJobId_ = jobId;
     }
-    setIfChanged(status_, range.set ? "Processing " + rangeText : "Processing " + std::to_string(n) + " frames");
+    setIfChanged(status_, range.set ? "Processing " + rangeText : "Processing " + std::to_string(ns) + " frames");
     LOGI("process: job launched (job python %s, worker %s)", jobPython.c_str(),
          useDummy() ? "dummy" : ltxPython.c_str());
-    startWatcher(jobId, root, keys);
+    startWatcher(jobId, root, ms.keys);  // the staged frames' keys (87: not the skipped ones)
   }
 
   // --- Decision 42 (a): follow the job and nudge Flame to re-render. EXPERIMENT. ---
