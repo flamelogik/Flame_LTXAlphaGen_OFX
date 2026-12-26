@@ -286,6 +286,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(rec["settings"]["memory"], "fast")
         self.assertEqual(rec["settings"]["direction"], "forward")
         self.assertEqual(rec["empty_frames"], [])
+        self.assertEqual(rec["empty_chunks"], [])
         box = rec["roi"]
         self.assertEqual(box[2] % 32, 0)
         self.assertTrue(out[0].startswith("ltxag plan chunks=1 frames=40 roi="))
@@ -319,6 +320,23 @@ class CliTest(unittest.TestCase):
         log = slurp(os.path.join(self.state, "logs", "ltx-alphagen.log"), "r")
         self.assertIn("(reverse, last frame first)", log)
         self.assertIn("reverse=True first_frame=1001", log)
+
+    def test_empty_chunk(self) -> None:
+        """Decision 86: a chunk whose matte stays black is named in the record (plate numbers); still done."""
+        inp = os.path.join(self.dir, "in.ltxa")
+        w, h, n = 512, 512, 50
+        a = np.zeros((n, h, w, 3), np.float16)
+        a[:17] = 0.5  # chunk 2 (frames 17-49 of Quarter's [0, 33], [17, 33]) sees only black
+        with open(inp, "wb") as fh:
+            fh.write(struct.pack("<4sIIIII", b"LTXA", 1, w, h, n, 3))
+            a.tofile(fh)
+        rc, out, err = self.run_cli(*self.job_args(inp, "--hold", "1", "--chunk", "quarter", "--roi", "none"))
+        self.assertEqual(rc, 0, err)
+        rec = json.loads(out[-1])
+        self.assertEqual(rec["state"], "done")
+        self.assertEqual(rec["empty_chunks"], [[2, 1018, 1050]])
+        self.assertIn("warning: Chunk 2 (frames 1018-1050) came back empty", err)
+        self.assertEqual(len(rec["empty_frames"]), 33)
 
     def test_formats_and_limit(self) -> None:
         inp = os.path.join(self.dir, "in.ltxa")

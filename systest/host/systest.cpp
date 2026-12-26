@@ -824,6 +824,49 @@ void testRange(Ctx& c) {
   checkClean(*in);
 }
 
+// Decision 86: a chunk that comes back empty (the dummy's matte of black frames) is named in the Status and
+// the footer, in frame numbers as the user sees them; the job is still done and the mattes are used.
+void testEmptyChunk(Ctx& c) {
+  c.readyConfig();
+  Scene sc{320, 240, 50, AlphaMode::Opaque};
+  auto in = c.node(sc, [sc](int f, int, int, std::vector<float>& px) {
+    sc.frame(f, px);
+    if (f >= 17)  // Quarter: chunks [0, 33] and [17, 33]: the second sees only black
+      for (size_t i = 0; i < px.size(); ++i)
+        if (i % 4 != 3) px[i] = 0.0f;
+  });
+  c.readyConfig(in.get());
+  in->setInt("chunkSize", 3);
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "job " + j.state + " " + j.message);
+  CHECK(contains(in->getString("status"), "Done: 50 frames, 1 empty chunk"), "status: " + in->getString("status"));
+  for (int f : {5, 40}) {
+    const Rendered r = in->render(f);
+    CHECK(r.status == kOfxStatOK, "render ok t=" + std::to_string(f));
+    CHECK(contains(in->persistent, "Chunk 2 (frames 18-50) came back empty: try a shorter Chunk Size"),
+          "footer t=" + std::to_string(f) + ": " + in->persistent);
+  }
+  checkMatte(in->render(5), sc, 5, [](const float* s, int, int) { return luma(s); }, 4e-3f, "chunk 1 matte t=5");
+  // Reprocessed with Reverse and a range: the numbers follow (frames 11-50, the black ones come first).
+  in->setInt("rangeIn", 11);
+  in->setBool("reverse", true);
+  j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "reverse job " + j.state + " " + j.message);
+  in->render(45);
+  CHECK(contains(in->persistent, "Chunk 1 (frames 18-50) came back empty") &&
+            contains(in->persistent, "or Reverse off."),
+        "reverse footer: " + in->persistent);
+  // Not every chunk empty: a normal clip leaves no warning.
+  auto in2 = c.node(sc);
+  in2->setInt("chunkSize", 3);
+  j = runJob(*in2, c.jobTimeout());
+  REQUIRE(j.state == "done", "normal job " + j.state + " " + j.message);
+  in2->render(40);
+  CHECK(in2->persistent.empty(), "no warning: " + in2->persistent);
+  CHECK(in2->getString("status") == "Done: 50 frames", "status: " + in2->getString("status"));
+  checkClean(*in2);
+}
+
 // Decision 80: a matte made by Process stays valid until the user reprocesses. A source that is
 // not bit-identical at render time (a denoiser upstream) still gets the matte, without a note; a
 // clearly different source gets the matte plus a footer note; a copy keeps the original's results
@@ -1705,7 +1748,7 @@ int main(int argc, char** argv) {
   const std::vector<Test> fast = {
       {"describe", testDescribe},     {"create_instance", testCreate},   {"colour_migration", testColourMigration},   {"gate", testGate},
       {"not_processed", testNotProcessed}, {"process_chunks_merge_purge", testProcess},
-      {"auto_hold", testAutoHold},    {"reverse", testReverse},          {"range", testRange},
+      {"auto_hold", testAutoHold},    {"reverse", testReverse},          {"range", testRange},              {"empty_chunk", testEmptyChunk},
       {"source_changed", testSourceChanged},
       {"roi", testRoi},               {"cancel", testCancel},            {"failures", testFailures},
       {"too_large", testTooLarge},    {"memory_warning", testMemoryWarning}, {"prep_window", testPrepWindow},

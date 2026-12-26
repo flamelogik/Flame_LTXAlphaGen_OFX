@@ -577,6 +577,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     std::string message, caption;
     bool passThrough = false;  // never processed: source + white matte (decision 71)
     bool note = false;         // the message is a note, not a warning (outside the range, 85)
+    bool runWarningApplies = false;  // a matte of the node's current run: its job's warning shows (86)
     bool failRender = false;   // processed, but no matte: loud marker, then fail the render
     const OfxRectI db = out->getBounds();
     OfxRectI sb = db;
@@ -640,6 +641,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
           message = "Outside Range In / Out: black matte.";
           note = true;
         } else if (!key.empty() && readMatte(cacheRoot(), key, w, h, half)) {
+          runWarningApplies = idx != nullptr;
           matte.resize(half.size());
           halfToFloat(half.data(), matte.data(), matte.size());
           applyRoiLimit(*src, matte, w, h);
@@ -748,6 +750,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         if (comps == 4) *px++ = v;
       }
     }
+    if (message.empty() && runWarningApplies) message = runWarning();  // decision 86: an empty chunk
     try {
       if (message.empty())  // a hit with a changed source has a message but no caption (80)
         clearPersistentMessage();
@@ -1108,6 +1111,23 @@ class AlphaGenEffect : public OFX::ImageEffect {
       }
     }
     return index_.get();
+  }
+
+  // Decision 86: the warning job.py recorded for the node's current run ("" = none), e.g. "Chunk 2 (frames
+  // 1037-1160) came back empty: ...". Read again on every render while the job runs, then kept.
+  std::string runWarning() {
+    std::string v;
+    roiState_->getValue(v);
+    const std::string run = parseRoiState(v).run;
+    if (run.empty()) return "";
+    if (run != warnRun_ || !warnFinal_) {
+      const std::string j = readFile(cacheRoot() + "/jobs/" + run + ".json");
+      const std::string state = jsonField(j, "state");
+      warnRun_ = run;
+      warnFinal_ = !state.empty() && state != "running";
+      warn_ = jsonField(j, "warning");
+    }
+    return warn_;
   }
 
   std::string lastJobStatus() {
@@ -1597,7 +1617,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     else
       LOGW("process: matte index not written (%s): render will need the exact source", indexErr.c_str());
     setIfChanged(roiState_, formatRoiState(roi));  // render keys on it from now on
-    if (range.set)  // <= ~30 characters: "Crop 1536x896, frames 1037-1160"
+    if (range.set)  // "Crop 1536x896, frames 37-160"; Flame cuts at ~30 characters (four-digit numbers may be cut)
       setIfChanged(roiInfo_, (useRoi ? "Crop " + std::to_string(roi.box.w) + "x" + std::to_string(roi.box.h)
                                      : std::string("No crop")) + ", " + rangeText);
     else
@@ -1704,8 +1724,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
       if (state == "running")
         text = "Processing: " + jsonField(j, "chunks_done") + "/" + jsonField(j, "chunks") +
                " chunks done";
-      else if (state == "done")
-        text = "Done: " + jsonField(j, "frames_done") + " frames";
+      else if (state == "done") {
+        const int empty = emptyChunkCount(j);  // decision 86: the footer has the details
+        text = "Done: " + jsonField(j, "frames_done") + " frames" +
+               (empty ? ", " + std::to_string(empty) + (empty == 1 ? " empty chunk" : " empty chunks") : "");
+      }
       else if (state == "cancelled")
         text = "Cancelled";
       else
@@ -1912,6 +1935,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
   std::unique_ptr<MatteIndex> index_;  // runIndex(): the loaded index of indexPath_ (80)
   std::string indexPath_;
   std::string changedLoggedRun_;  // the index whose changed source was logged at WARN
+  std::string warnRun_, warn_;     // runWarning(): the run read last and its warning (86)
+  bool warnFinal_ = false;
   std::atomic<bool> stopFlag_{false};
 };
 

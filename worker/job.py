@@ -16,7 +16,8 @@ full_width full_height roi[x0,y0,w,h] (top-down); results are pasted into black 
 Merge (decision 62): merge "smooth" blends overlaps by the weights in contrib; "flow" warps the
 two mattes towards each other first (ltxag_worker/morph.py).
 Status file <cache_root>/jobs/<job_id>.json is rewritten after every chunk (state "running")
-and at the end, so the plugin can follow progress.
+and at the end, so the plugin can follow progress. Decision 86: a chunk whose matte max stays below EMPTY_MAX
+adds "empty_chunks" [[chunk number, first, last frame]] and a plain "warning" (the node's footer); still done.
 Real worker (manifest has worker_python): talks to the RESIDENT worker server over a Unix socket
 (ltx_worker.py --serve; decisions 11/19/33/55), starting it if none is running. Extra manifest
 fields: worker_socket, unload, flame_pid, colour ("Auto"|"Bypass"), colour_tag (the colourspace the
@@ -210,6 +211,17 @@ def frame_number(m: dict):
     counted up, or down from the run's last frame with reverse (decision 84: staged frame 0 is the last)."""
     first, n, rev = int(m.get("first_frame", 1)), int(m["frames"]), bool(m.get("reverse", False))
     return (lambda f: first + n - 1 - f) if rev else (lambda f: first + f)
+
+
+EMPTY_MAX = 0.05  # decision 86: a chunk whose matte never reaches this came back empty (= cli_export's empty_frames)
+
+
+def empty_warning(empty: list, reverse: bool) -> str:
+    """Decision 86: the plain footer text for empty chunks ([chunk number, first, last frame] each). ASCII only:
+    the plugin reads it with jsonField (no escapes)."""
+    what = ", ".join(f"{i} (frames {lo}-{hi})" for i, lo, hi in empty)
+    return (f"{'Chunk' if len(empty) == 1 else 'Chunks'} {what} came back empty: try a shorter Chunk Size, "
+            f"a tighter ROI, or {'Reverse off' if reverse else 'Reverse'}.")
 
 
 def record_vram(m: dict, line: str, state: str) -> None:
@@ -600,6 +612,10 @@ def main() -> int:
 
     results: dict[int, np.ndarray] = {}
     finished: set[int] = set()
+    empty: list[list[int]] = []  # decision 86: [chunk number, first, last frame number] of empty chunks
+
+    def warning_fields() -> dict:
+        return {"empty_chunks": empty, "warning": empty_warning(empty, bool(m.get("reverse")))} if empty else {}
 
     def finalize(f: int) -> None:
         parts = contrib[f]
@@ -660,6 +676,12 @@ def main() -> int:
             results[i] = np.fromfile(f"{out_prefix}_{i}.bin", dtype="<f2",
                                      offset=transport.HEADER.size).reshape(n, m["height"], m["width"])
             os.unlink(f"{out_prefix}_{i}.bin")
+            peak = float(results[i].max()) if results[i].size else 0.0
+            if peak < EMPTY_MAX:  # decision 86: e.g. a small or absent subject over a long chunk
+                lo, hi = sorted((number(s), number(s + n - 1)))
+                empty.append([i + 1, lo, hi])
+                log.warn(f"chunk {i + 1}/{len(chunks)} (frames {lo}-{hi}) came back empty: matte max {peak:.4f} "
+                         f"< {EMPTY_MAX}")
             for f in range(s, s + n):
                 finalize(f)
             for j in list(results):
@@ -671,7 +693,7 @@ def main() -> int:
                      f"{len(finished)}/{len(keys)} frames cached")
             t_chunk = time.time()
             cache.write_status(root, job_id, "running", "", chunks_done=i + 1, chunks=len(chunks),
-                               frames_done=len(finished), frames=len(keys))
+                               frames_done=len(finished), frames=len(keys), **warning_fields())
         elif line == "done":
             state, message = "done", ""
         elif line.startswith("error "):
@@ -689,7 +711,7 @@ def main() -> int:
         record_vram(m, vram_line, state if not message.startswith("oom") else "oom")
     cache.clear_pending(root, keys)
     cache.write_status(root, job_id, state, message, chunks_done=len(chunks) if state == "done" else -1,
-                       chunks=len(chunks), frames_done=len(finished), frames=len(keys))
+                       chunks=len(chunks), frames_done=len(finished), frames=len(keys), **warning_fields())
     for p in [m["input"], manifest_path, pid_file] + [f"{out_prefix}_{i}.bin" for i in range(len(chunks))]:
         try:
             os.unlink(p)

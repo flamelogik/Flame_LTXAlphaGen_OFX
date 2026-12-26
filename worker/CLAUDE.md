@@ -9,7 +9,9 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   folder, so only the plugin knows it. Manifest: `job_id node_id input width height frames chunks
   contrib frame_keys cache_root worker [worker_python worker_args worker_socket model_dir unload
   colour ocio_config seed] seconds simulate precision vram flame_pid title`, plus `merge`
-  ("smooth"|"flow"), `full_width full_height`, `roi` [x,y,w,h] (with an ROI, `width/height` = crop).
+  ("smooth"|"flow"), `full_width full_height`, `roi` [x,y,w,h] (with an ROI, `width/height` = crop),
+  `reverse` / `first_frame` (84/85, only when set): `frame_number` maps a staged frame to the number the user
+  sees (progress line, empty-chunk warning); the merge itself is unaware of the order.
 - CLI mode (decision 83, `cli/CLAUDE.md`): `job.py --events` prints `ltxag stage/step/vram/chunk_done/progress`
   lines and turns SIGTERM/SIGINT into Cancel; with `LTXAG_STATE_DIR` set, the log goes to `<state>/logs/`, the config
   comes only from `LTXAG_CONFIG` and no refresh marker is written. `cli_export.py` writes matte/png16/exr.
@@ -155,6 +157,17 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   so job.py waits up to 5 s before classifying.
 - `tools/resident_smoke.py` (15 checks): stay, reuse (22 → 11 s), precision change, unload,
   idle timeout, Flame death, mid-job kill ("ended unexpectedly (signal 9)", no leftovers), ACEScg.
+
+## Empty-chunk warning (decision 86, PROPOSED 2026-12-26)
+
+From a real failure (long chunks on a small or absent subject came back black, no error). job.py takes each
+chunk's raw result (the crop, before merge and paste-back): max < `EMPTY_MAX` 0.05 (the same threshold as the
+CLI's `empty_frames`) = an empty chunk: a WARN with chunk number and frame range (`frame_number`), and the status
+file gets `empty_chunks` [[chunk number, first, last]] and a plain ASCII `warning` (every write from then on;
+both absent otherwise, so old readers see the same file). The job still counts as done and its mattes are cached.
+Plugin: Status "Done: N frames, 1 empty chunk", the warning in the node's footer on frames of that run (render
+reads `jobs/<run>.json`, then keeps it); CLI: record `empty_chunks`, the warning on stderr. Tip names Reverse (or
+Reverse off), a shorter Chunk Size and a tighter ROI. Not done (OPEN): Auto shortening chunks after an empty one.
 
 ## Merge (decision 62, Flow Warp)
 

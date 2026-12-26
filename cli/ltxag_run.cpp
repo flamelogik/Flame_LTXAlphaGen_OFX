@@ -592,7 +592,8 @@ struct Record {
   std::string state = "failed", message;
   int exitCode = kExitFailed;
   std::string settings = "null", plan = "null", chunks = "null", roi = "null", sha = "null", modelFiles = "[]",
-              runtimeCommit = "null", gpu = "null", chunkSeconds = "[]", emptyFrames = "[]", outputs = "null";
+              runtimeCommit = "null", gpu = "null", chunkSeconds = "[]", emptyFrames = "[]", outputs = "null",
+              emptyChunks = "[]";  // decision 86: [[chunk number, first, last plate frame], ...]
   long plateFirst = -1, plateLast = -1;
   double totalSeconds = 0.0;
 };
@@ -603,7 +604,8 @@ void finish(const Options& o, const Record& r) {
      << ",\"runtime_commit\":" << r.runtimeCommit << ",\"model_files\":" << r.modelFiles
      << ",\"settings\":" << r.settings << ",\"plan\":" << r.plan << ",\"chunks\":" << r.chunks
      << ",\"roi\":" << r.roi << ",\"chunk_seconds\":" << r.chunkSeconds << ",\"total_seconds\":"
-     << fmt(r.totalSeconds) << ",\"empty_frames\":" << r.emptyFrames << ",\"plate_first\":"
+     << fmt(r.totalSeconds) << ",\"empty_frames\":" << r.emptyFrames << ",\"empty_chunks\":" << r.emptyChunks
+     << ",\"plate_first\":"
      << (r.plateFirst < 0 ? std::string("null") : std::to_string(r.plateFirst)) << ",\"plate_last\":"
      << (r.plateLast < 0 ? std::string("null") : std::to_string(r.plateLast)) << ",\"input_sha256\":" << r.sha
      << ",\"outputs\":" << r.outputs << ",\"gpu\":" << r.gpu << ",\"state\":" << jsonStr(r.state)
@@ -1087,6 +1089,10 @@ int runJob(const Options& o) {
   }
   const std::string status = readFile(cacheRoot + "/jobs/" + jobId + ".json");
   std::string jobState = jsonField(status, "state"), jobMessage = jsonField(status, "message");
+  if (!jsonList(status, "empty_chunks").empty()) {  // decision 86: job.py's plate numbers (first_frame = --first)
+    rec.emptyChunks = jsonList(status, "empty_chunks");
+    say("warning: " + jsonField(status, "warning"));
+  }
   LOGI("cli: job.py ended (status %d): %s %s", jobStatus, jobState.c_str(), jobMessage.c_str());
   rec.totalSeconds = seconds();
 

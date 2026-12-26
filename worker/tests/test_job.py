@@ -80,6 +80,39 @@ class JobTest(unittest.TestCase):
                 self.assertEqual(hdr, (transport.OUT_MAGIC, 1, 7, 5, 1, 1))
                 np.testing.assert_allclose(got, want[i], atol=2e-3)
 
+    def test_empty_chunk_warning(self):
+        # Decision 86: chunk 2 sees only black frames (the dummy's matte = luminance = 0): a WARN, the status
+        # names it in frame numbers as the user sees them, and the job still counts as done.
+        rng = np.random.default_rng(3)
+        frames = rng.random((12, 5, 7, 3)).astype(np.float16)
+        frames[4:] = 0
+        chunks = [[0, 8], [4, 8]]
+        contrib = [[[0, 1.0]]] * 5 + [[[0, 0.75], [1, 0.25]], [[0, 0.25], [1, 0.75]]] + [[[1, 1.0]]] * 5
+        for extra, span, tip in (({}, [5, 12], "or Reverse."),
+                                 ({"reverse": True, "first_frame": 1001}, [1001, 1008], "or Reverse off.")):
+            with tempfile.TemporaryDirectory() as root:
+                rc, keys, status = self.run_job(root, frames, chunks, contrib, **extra)
+                self.assertEqual((rc, status["state"]), (0, "done"), status)
+                self.assertEqual(status["empty_chunks"], [[2] + span])
+                self.assertEqual(status["warning"], f"Chunk 2 (frames {span[0]}-{span[1]}) came back empty: try a "
+                                                    f"shorter Chunk Size, a tighter ROI, {tip}")
+                with open(os.path.join(root, ".cache/ltx-alphagen/logs/ltx-alphagen.log")) as f:
+                    self.assertIn(f"chunk 2/2 (frames {span[0]}-{span[1]}) came back empty", f.read())
+        with tempfile.TemporaryDirectory() as root:  # nothing empty: no new fields
+            rc, keys, status = self.run_job(root, rng.random((12, 5, 7, 3)).astype(np.float16), chunks, contrib)
+            self.assertEqual(status["state"], "done")
+            self.assertNotIn("warning", status)
+            self.assertNotIn("empty_chunks", status)
+        self.assertEqual(self.job_module().empty_warning([[1, 1, 73], [3, 120, 160]], False),
+                         "Chunks 1 (frames 1-73), 3 (frames 120-160) came back empty: try a shorter Chunk Size, "
+                         "a tighter ROI, or Reverse.")
+
+    @staticmethod
+    def job_module():
+        import job
+
+        return job
+
     def read_matte(self, root, key, h, w):
         with open(cache.matte_path(root, key), "rb") as f:
             hdr = transport.HEADER.unpack(f.read(transport.HEADER.size))

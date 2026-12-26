@@ -106,6 +106,7 @@ manifest and staging rows with the old inline code):
   the JSON record (also `--result FILE`): tool, version, git, runtime_commit, model_files, settings (Auto
   resolved), plan, chunks [[start,len,hold]], roi, chunk_seconds, total_seconds, empty_frames, plate_first,
   plate_last, input_sha256, outputs, gpu {name, driver, vram_total_gb, vram_peak_gb, torch_peak_reserved_gb},
+  empty_chunks [[chunk number, first, last plate frame]] (86; [] = none; stderr also gets job.py's warning),
   state done|failed|cancelled|refused, message, exit_code.
 - `--estimate`: exactly `{plan, need_gb, available_gb, fits, ram_need_gb}`; no state written, no model.
   With Auto hold `plan.chunks` is null (planned from motion while staging).
@@ -117,7 +118,7 @@ manifest and staging rows with the old inline code):
 - ctest `run_plan` (`cli/tests/test_run_plan.cpp`): manifest and staging rows equal the plugin's former
   inline code; `--estimate` equals the shared code's plan for 9 memory/size cases (fixed GPU/RAM numbers).
 - ctest `cli` (`cli/tests/test_cli.py`, WORKER_TEST_PYTHON): help/version, usage errors, bad input,
-  estimate keys, dummy end to end (matte = the dummy's luminance, ROI, sha256, record), png16/exr + `--limit`,
+  estimate keys, `--reverse` (84), an empty chunk (86), dummy end to end (matte = the dummy's luminance, ROI, sha256, record), png16/exr + `--limit`,
   overwrite refusal, memory refusal, worker failure, HOME missing / unreadable / stays empty, SIGTERM with the
   dummy and with a fake resident server (`cli/tests/fake_server.py`, `$LTXAG_TEST_WORKER`): exit 143,
   nothing survives, no outputs.

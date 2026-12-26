@@ -144,6 +144,10 @@ bool resolveRange(int in, int out, int clipN, FrameRange& r, std::string& err);
 std::string jsonStr(const std::string& s);
 // Value of "key" in JSON written by Python's json.dump (flat objects; "" if absent).
 std::string jsonField(const std::string& j, const std::string& key);
+// The raw "[...]" list value of "key" (nested lists included; "" if absent), e.g. job.py's empty_chunks (86).
+std::string jsonList(const std::string& j, const std::string& key);
+// Decision 86: how many chunks job.py's status reports as empty (its empty_chunks list).
+int emptyChunkCount(const std::string& status);
 std::string readFile(const std::string& path);
 uint64_t fnv(const std::string& s);
 // Decision 38: the licence text's hash, stored on acceptance (licence_hash in the config).

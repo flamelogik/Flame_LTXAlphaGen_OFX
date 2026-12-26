@@ -319,6 +319,14 @@ While a job runs, the frames show `PROCESSING`. You can keep working in Flame, b
 GPU-heavy work while processing. One job runs at a time: while one runs, Process on any node
 says so and does nothing; press it again when the job has finished or been cancelled.
 
+**Empty chunks.** Sometimes the model finds nothing in a chunk and returns a black matte for all
+of its frames, for example when the subject is small, hidden for a long stretch or leaves the
+frame. The job still finishes, but the Status says `Done: 160 frames, 1 empty chunk` and the
+node's footer names the chunk and its frames, e.g. `Chunk 2 (frames 1037-1160) came back empty:
+try a shorter Chunk Size, a tighter ROI, or Reverse.` Shorter chunks often find the subject;
+**Range In / Out** keeps the ROI tight on part of the shot; **Reverse** starts where the subject
+is clear.
+
 **Before a job starts**, the plugin checks that the clip fits: GPU memory, and with Balanced or
 Low Memory also the computer's RAM (see [Memory](#memory)). If the GPU may be too small, it asks
 once whether to start anyway; the estimate errs on the safe side, so Yes often works. If the GPU

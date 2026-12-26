@@ -102,6 +102,11 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   as the fallback); purging one of two nodes sharing a run removes both's mattes. Indexes age out with
   the 30-day sweep (not in the 50 GB cap), Purge All removes them. UNVERIFIED in Flame and with
   Neat Video: whether its variation stays under 0.05 (DEBUG logs the difference per frame).
+- **86. Empty-chunk warning** (PROPOSED, 2026-12-26; job.py side in `worker/CLAUDE.md`): the watcher's Status
+  "Done: N frames, 1 empty chunk" (`emptyChunkCount`, run_plan.h); render shows job.py's `warning` as the
+  footer (warning level) on frames served from the node's current run index, when nothing else is to be said
+  (`runWarning`: `jobs/<run>.json`, re-read while running, then kept). UNVERIFIED in Flame: the footer text
+  length Flame shows.
 - **PROCESSING race (49):** the plugin writes the frames' pending markers itself (Flame's pid)
   just before launching; job.py rewrites them with its pid. Otherwise Flame's render right after
   the button press beat job.py (~50 ms) and showed NOT PROCESSED for the whole job. The plugin's

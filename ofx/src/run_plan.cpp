@@ -299,6 +299,24 @@ std::string jsonField(const std::string& j, const std::string& key) {
   return j.substr(b, e - b);
 }
 
+std::string jsonList(const std::string& j, const std::string& key) {
+  const std::string k = "\"" + key + "\": [";
+  const auto p = j.find(k);
+  if (p == std::string::npos) return "";
+  const size_t b = p + k.size() - 1;
+  int depth = 0;
+  for (size_t i = b; i < j.size(); ++i) {
+    if (j[i] == '[') ++depth;
+    if (j[i] == ']' && --depth == 0) return j.substr(b, i - b + 1);
+  }
+  return "";
+}
+
+int emptyChunkCount(const std::string& status) {
+  const std::string l = jsonList(status, "empty_chunks");
+  return l.empty() ? 0 : std::max(0, int(std::count(l.begin(), l.end(), '[')) - 1);
+}
+
 std::string readFile(const std::string& path) {
   std::ifstream in(path);
   std::stringstream ss;

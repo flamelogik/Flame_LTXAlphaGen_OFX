@@ -258,9 +258,21 @@ static void testRange() {
   CHECK(!resolveRange(60, 0, 50, r, err) && err.find("last frame (50)") != std::string::npos);
 }
 
+// Decision 86: job.py's status as json.dump writes it.
+static void testStatusLists() {
+  const std::string st = "{\"state\": \"done\", \"frames\": 50, \"empty_chunks\": [[2, 18, 50], [4, 90, 99]], "
+                         "\"warning\": \"Chunks 2 (frames 18-50), 4 (frames 90-99) came back empty\"}";
+  CHECK(jsonList(st, "empty_chunks") == "[[2, 18, 50], [4, 90, 99]]");
+  CHECK(emptyChunkCount(st) == 2);
+  CHECK(jsonField(st, "warning") == "Chunks 2 (frames 18-50), 4 (frames 90-99) came back empty");
+  CHECK(jsonList("{\"state\": \"done\"}", "empty_chunks").empty() && emptyChunkCount("{}") == 0);
+  CHECK(emptyChunkCount("{\"empty_chunks\": [[1, 1, 73]]}") == 1);
+}
+
 int main(int argc, char** argv) {
   testManifest();
   testRange();
+  testStatusLists();
   testStager();
   if (argc > 1) testCliPlan(argv[1]);
   if (failures) {
