@@ -43,7 +43,7 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 
 - **37/52.** Layout follows Flame's rules (below). Tab 1, exactly 6 columns (user, 2026-12-05):
   Alpha Gen (Input Colour, Process, Status, Show Marker: 5 rows) | GPU Memory (Memory, Precision,
-  Unload GPU: 5; Memory defined first) | Chunking (Chunk Size, Merge: 4) | Motion (Frame Hold: 2) |
+  Unload GPU: 5; Memory defined first) | Chunking (Chunk Size, Merge: 4) | Motion (Frame Hold, Reverse: 3) |
   ROI (Alpha) (4) | Cache (5). So the Setup page's groups overflow to tab 2, which Flame names
   "Setup" after the 2nd OFX page: Advanced (VRAM Reserve, Save Default, the Version label
   "x.y.z (git hash)", so a Flame test shows which build is loaded: 3 rows) | Licence | Models |
@@ -157,6 +157,13 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   thresholds). Log: motion median/max and the plan (`start+len@kx`), DEBUG motion per frame.
   System test `auto_hold`: 60 px jumps → 1x + 4x chunks; a slow clip → the Off plan. Thresholds
   from synthetic data only; OPEN: a tracked-camera case, real footage.
+- **84. Reverse** (PROPOSED, user 2026-12-26, issue #9): boolean `reverse` in the Motion column (a choice takes
+  2 rows and the column also holds Range In / Out, 85). The model sees the run's frames last to first: staged
+  position s holds frame `stagedOffset(s, n, rev)` (run_plan.h); chunks, contributions, motion (so Auto hold
+  plans on the model's order) and the manifest's `frame_keys` are in staged order, the matte index (80) and
+  the pending markers in frame order, so each matte lands under its own frame's key and render is unchanged.
+  Key `|dir=rev` after the hold part (Forward = the old key); manifest `reverse` only when on (job.py's frame
+  numbers). Fetching frames backwards from Flame: speed UNVERIFIED. Systest `reverse`, CLI `--reverse`.
 - **62.** Merge: **Smooth** (default) = crossfade weights shaped by smoothstep
   (`frameContributions(..., smooth)`), computed here; **Flow Warp** is done by job.py
   (`worker/CLAUDE.md`). Not in the cache key.

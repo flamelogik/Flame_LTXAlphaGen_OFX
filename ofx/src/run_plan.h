@@ -125,6 +125,12 @@ class CropStager {
   std::vector<float> rgb_, mask_;
 };
 
+// Decision 84 (Reverse): the model sees the run's frames last to first. Staged position s (the s-th frame
+// the model sees) holds the run's frame stagedOffset(s, n, reverse) (0 = the run's first frame); chunks,
+// contributions, motion and the manifest's frame_keys are all in staged order, so each matte still lands
+// under its own frame's key. Forward: s itself (the manifest is unchanged).
+inline int stagedOffset(int s, int n, bool reverse) { return reverse ? n - 1 - s : s; }
+
 std::string jsonStr(const std::string& s);
 // Value of "key" in JSON written by Python's json.dump (flat objects; "" if absent).
 std::string jsonField(const std::string& j, const std::string& key);
@@ -157,6 +163,11 @@ struct ManifestSpec {
   std::string vramJson;
   long flamePid = 0;
   std::string title;
+  // Decisions 84/85: frame numbers for job.py's messages (the progress window, the empty-chunk warning):
+  // staged frame s is frame firstFrame + stagedOffset(s, frames, reverse). Written only when not the
+  // default (forward, 1), so the manifest of every earlier setting stays byte-identical.
+  bool reverse = false;
+  int firstFrame = 1;
 };
 std::string manifestJson(const ManifestSpec& s);
 

@@ -68,6 +68,12 @@ manifest and staging rows with the old inline code):
     server exits by itself after an Unload job), then SIGKILLs their groups. Also the pid in
     `worker.sock.json` (macOS has no subreaper).
 
+- `--reverse` (decision 84): pass 2 reads the LTXA frames last to first (`stagedOffset`), the manifest gets the
+  keys in staged order plus `reverse` and `first_frame` (= `--first`, for job.py's frame numbers); outputs keep
+  their plate numbers; the record's `chunks` are in the model's order; `settings.direction` forward|reverse.
+- No `--range` (decision 85 is the plugin's Range In / Out): the runner writes only the frames it wants into
+  the LTXA file, which is the same and keeps the contract small.
+
 ## Python changes (plugin behaviour unchanged when unset)
 
 - `ltxag_worker/log.py`: `$LTXAG_STATE_DIR` → `<state>/logs/ltx-alphagen.log`; `$LTXAG_CONFIG` names the

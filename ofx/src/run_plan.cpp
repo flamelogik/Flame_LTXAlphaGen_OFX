@@ -349,7 +349,10 @@ std::string manifestJson(const ManifestSpec& s) {
   js << ",\"seconds\":" << s.seconds << ",\"simulate\":" << jsonStr(s.simulate)
      << ",\"precision\":" << jsonStr(s.precision) << ",\"memory\":" << jsonStr(s.memory)
      << ",\"offload\":" << jsonStr(s.offload) << ",\"sim_vram_gb\":" << s.simVramGB << ",\"sim_ram_gb\":" << s.simRamGB
-     << ",\"vram\":" << s.vramJson << ",\"flame_pid\":" << s.flamePid << ",\"title\":" << jsonStr(s.title) << "}";
+     << ",\"vram\":" << s.vramJson << ",\"flame_pid\":" << s.flamePid << ",\"title\":" << jsonStr(s.title);
+  if (s.reverse) js << ",\"reverse\":true";
+  if (s.firstFrame != 1) js << ",\"first_frame\":" << s.firstFrame;
+  js << "}";
   return js.str();
 }
 

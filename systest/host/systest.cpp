@@ -409,7 +409,7 @@ const std::vector<std::string> kExpectedParams = {
     "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "mergeMode", "roiMargin",
     "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "simSeconds",
     "simulate", "simNeedGB", "pythonPath", "enforceGate", "autoRefresh", "useDummy", "initialized", "nodeId",
-    "refreshTick", "roiState", "version", "memoryTier", "offload"};
+    "refreshTick", "roiState", "version", "memoryTier", "offload", "reverse"};
 
 void testDescribe(Ctx& c) {
   OfxPlugin* p = c.host->plugin();
@@ -698,6 +698,61 @@ void testAutoHold(Ctx& c) {
   note(line);
   CHECK(jsonField(j.json, "chunks") == "2" && !contains(line, "@2x") && !contains(line, "@4x"),
         "slow clip: the Off plan (2 chunks at 1x): " + line);
+  checkClean(*in2);
+}
+
+// Decision 84: Reverse stages the clip last to first. Every frame still gets its own matte (the dummy's
+// matte is the frame's luminance, so a key landing under another frame shows), the progress counts down,
+// Reverse is part of the key (Forward mattes miss), and Auto hold plans on the order the model sees: the
+// fast half of the clip comes first.
+void testReverse(Ctx& c) {
+  c.readyConfig();
+  Scene sc{320, 240, 50, AlphaMode::Opaque};
+  auto in = c.node(sc);
+  c.readyConfig(in.get());
+  in->setInt("chunkSize", 3);  // Quarter: 2 chunks
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "forward job " + j.state + " " + j.message);
+  in->setBool("reverse", true);
+  checkFailed(in->render(5), "Reverse on a node processed forward");
+  CHECK(contains(in->persistent, "Matte missing"), "Reverse misses the forward cache: " + in->persistent);
+  j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "reverse job " + j.state + " " + j.message);
+  CHECK(jsonField(j.json, "chunks") == "2", "two chunks: " + jsonField(j.json, "chunks"));
+  CHECK(contains(fakeProgress(), "Chunk 1/2 · frames 50–"), "progress counts down from the last frame");
+  float worst = 0;
+  for (int f = 0; f < sc.n; ++f) {
+    const Rendered r = in->render(f);
+    CHECK(in->persistent.empty(), "reverse frame " + std::to_string(f) + " footer: " + in->persistent);
+    worst = std::max(worst, checkMatte(r, sc, f, [](const float* s, int, int) { return luma(s); }, 4e-3f,
+                                       "reverse frame " + std::to_string(f)));
+  }
+  note("reverse: 50 frames, worst matte error " + std::to_string(worst));
+  in->setBool("reverse", false);
+  in->render(5);
+  CHECK(in->persistent.empty(), "forward again: the forward run's mattes still hit: " + in->persistent);
+  checkClean(*in);
+
+  const std::string logPath = home() + "/.cache/ltx-alphagen/logs/ltx-alphagen.log";
+  Scene fast{320, 240, 50, AlphaMode::Opaque};
+  fast.jump = 60.0;  // fast motion in the clip's second half
+  auto in2 = c.node(fast);
+  in2->setInt("chunkSize", 3);
+  in2->setInt("frameHold", 1);  // Auto
+  in2->setBool("reverse", true);
+  j = runJob(*in2, c.jobTimeout());
+  REQUIRE(j.state == "done", "reverse auto hold job " + j.state + " " + j.message);
+  const std::string log = readFile(logPath);
+  const size_t pos = log.rfind("auto hold: motion px/frame");
+  const std::string line = pos == std::string::npos ? std::string() : log.substr(pos, log.find('\n', pos) - pos);
+  note(line);
+  const size_t first = line.find("chunk(s) ");
+  const std::string plan = first == std::string::npos ? std::string() : line.substr(first + 9);
+  CHECK(plan.rfind("0+", 0) == 0 && plan.find("@4x") < plan.find("@1x"),
+        "reverse: the fast (held) chunk first, then 1x: " + line);
+  for (int f : {0, 20, 30, 49})
+    checkMatte(in2->render(f), fast, f, [](const float* s, int, int) { return luma(s); }, 4e-3f,
+               "reverse auto hold frame " + std::to_string(f));
   checkClean(*in2);
 }
 
@@ -1582,7 +1637,7 @@ int main(int argc, char** argv) {
   const std::vector<Test> fast = {
       {"describe", testDescribe},     {"create_instance", testCreate},   {"colour_migration", testColourMigration},   {"gate", testGate},
       {"not_processed", testNotProcessed}, {"process_chunks_merge_purge", testProcess},
-      {"auto_hold", testAutoHold},    {"source_changed", testSourceChanged},
+      {"auto_hold", testAutoHold},    {"reverse", testReverse},          {"source_changed", testSourceChanged},
       {"roi", testRoi},               {"cancel", testCancel},            {"failures", testFailures},
       {"too_large", testTooLarge},    {"memory_warning", testMemoryWarning}, {"prep_window", testPrepWindow},
       {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8}, {"memory_tiers", testMemoryTiers},

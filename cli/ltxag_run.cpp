@@ -104,6 +104,8 @@ const char* const kHelp =
     "  --chunk auto|full|half|quarter    Chunk Size (default auto: the longest that fits)\n"
     "  --merge smooth|flow        Merge of overlapping chunks (default smooth)\n"
     "  --hold auto|1|2|4|8        Frame Hold (default auto; 1 = off)\n"
+    "  --reverse                  Reverse: the model sees the frames last to first (outputs keep their\n"
+    "                             plate numbers; chunks in the record are in that order)\n"
     "  --roi alpha|X,Y,W,H|none   ROI: from the input's alpha (default), a box (top-down pixels, grown\n"
     "                             like the alpha's bounds), or the whole frame\n"
     "  --roi-margin N             pixels around the ROI (default 64, at least 32)\n"
@@ -149,6 +151,7 @@ struct Options {
               hold = "auto", roi = "alpha";
   int roiMargin = 64;
   bool blackOut = false, limit = false;
+  bool reverse = false;  // decision 84
   int seed = 1234;
   std::string modelDir, ltxPython, embeddings, jobPython, ocioConfig;
   int width = 0, height = 0, frames = 0;
@@ -213,6 +216,7 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
     else if (k == "--overwrite") ok = flag(o.overwrite);
     else if (k == "--black-out") ok = flag(o.blackOut);
     else if (k == "--limit") ok = flag(o.limit);
+    else if (k == "--reverse") ok = flag(o.reverse);
     else if (k == "--dummy") ok = flag(o.dummy);
     else if (k == "--state-dir") ok = val(o.stateDir);
     else if (k == "--config") ok = val(o.config);
@@ -896,7 +900,8 @@ int runJob(const Options& o) {
        << ",\"memory_requested\":" << jsonStr(kMemoryTierKeys[int(p.requested)])
        << ",\"offload\":" << jsonStr(offloadArg(p.offload)) << ",\"chunk\":" << jsonStr(sizeName(p.plan.sizeIdx))
        << ",\"chunk_requested\":" << jsonStr(o.chunk) << ",\"merge\":" << jsonStr(o.merge)
-       << ",\"hold\":" << jsonStr(o.hold) << ",\"roi\":" << jsonStr(o.roi) << ",\"roi_margin\":" << o.roiMargin
+       << ",\"hold\":" << jsonStr(o.hold) << ",\"direction\":" << jsonStr(o.reverse ? "reverse" : "forward")
+       << ",\"roi\":" << jsonStr(o.roi) << ",\"roi_margin\":" << o.roiMargin
        << ",\"black_out\":" << (o.blackOut ? "true" : "false") << ",\"limit\":" << (o.limit ? "true" : "false")
        << ",\"seed\":" << o.seed << ",\"unload\":true,\"reserve_gb\":" << fmt(p.head)
        << ",\"format\":" << jsonStr(o.format) << ",\"worker\":" << jsonStr(o.dummy ? "dummy" : "ltx") << "}";
@@ -931,12 +936,13 @@ int runJob(const Options& o) {
     std::vector<double> motion(N, 0.0);
     std::vector<uint16_t> frame(size_t(box.w) * box.h * 3);
     const auto ts = std::chrono::steady_clock::now();
-    for (int f = 0; f < N; ++f) {
+    for (int s = 0; s < N; ++s) {  // decision 84: staged position s holds frame stagedOffset(s)
       if (gStop) {
         writer.close();
         cleanup();
         return fail(o, rec, kExitCancelled, "cancelled", "cancelled while staging");
       }
+      const int f = stagedOffset(s, N, o.reverse);
       if (!in.read(f, halves)) {
         writer.close();
         cleanup();
@@ -945,7 +951,7 @@ int runJob(const Options& o) {
       halfToFloat(halves.data(), px.data(), px.size());
       for (int y = 0; y < box.h; ++y)
         stager.row(y, px.data() + size_t(box.y + y) * W * C, C, frame.data() + size_t(y) * box.w * 3);
-      if (analyzer) motion[f] = analyzer->endFrame();
+      if (analyzer) motion[s] = analyzer->endFrame();  // in the order the model sees (75)
       if (!writer.writeFrame(frame.data(), err)) {
         writer.close();
         cleanup();
@@ -953,7 +959,7 @@ int runJob(const Options& o) {
       }
     }
     writer.close();
-    LOGI("cli: staged %d frames %dx%d in %.2f s", N, box.w, box.h,
+    LOGI("cli: staged %d frames %dx%d%s in %.2f s", N, box.w, box.h, o.reverse ? " (reverse, last frame first)" : "",
          std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
     if (pl.hold == 0) {
       pl.plan.chunks = planAutoChunks(autoHolds(motion), pl.plan.sizeIdx);
@@ -983,7 +989,9 @@ int runJob(const Options& o) {
   ms.width = box.w, ms.height = box.h, ms.fullWidth = W, ms.fullHeight = H, ms.frames = N;
   ms.useRoi = useRoi, ms.roi = box;
   ms.flowMerge = o.merge == "flow";
-  ms.chunks = chunks, ms.overlap = pl.plan.overlap, ms.keys = keys;
+  ms.chunks = chunks, ms.overlap = pl.plan.overlap;
+  for (int s = 0; s < N; ++s) ms.keys.push_back(keys[size_t(stagedOffset(s, N, o.reverse))]);  // staged order (84)
+  ms.reverse = o.reverse, ms.firstFrame = o.first;
   ms.cacheRoot = cacheRoot;
   ms.worker = res + (o.dummy ? "/worker/dummy_worker.py" : "/worker/ltx_worker.py");
   if (!o.dummy && std::getenv("LTXAG_TEST_WORKER") && *std::getenv("LTXAG_TEST_WORKER"))

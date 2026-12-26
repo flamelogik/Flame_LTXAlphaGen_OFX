@@ -134,6 +134,7 @@ constexpr const char* kPChunkSize = "chunkSize";
 constexpr const char* kPMerge = "mergeMode";
 // [Motion]
 constexpr const char* kPFrameHold = "frameHold";
+constexpr const char* kPReverse = "reverse";  // decision 84
 // [GPU Memory]
 constexpr const char* kPMemory = "memoryTier";  // decision 82: Auto / Fast / Balanced / Low Memory (offload.h)
 // [ROI]
@@ -370,6 +371,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     dst_ = fetchClip(kOfxImageEffectOutputClipName);
     chunkSize_ = fetchChoiceParam(kPChunkSize);
     frameHold_ = fetchChoiceParam(kPFrameHold);
+    reverse_ = fetchBooleanParam(kPReverse);
     memory_ = fetchChoiceParam(kPMemory);
     legacyOffload_ = fetchChoiceParam(kPOffload);
     merge_ = fetchChoiceParam(kPMerge);
@@ -905,7 +907,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const bool closed = gateClosed();
     for (const char* p : {kPColourMode, kPProcess, kPShowMarker, kPPurgeNode, kPPrecision, kPUnload,
                           kPHeadroom, kPSaveDefault, kPChunkSize, kPMerge,
-                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPMemory}) {
+                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPMemory, kPReverse}) {
       // Decision 82: Balanced / Low Memory fix the precision at fp8; the tiers are CUDA only.
       const bool on = !closed && !(!std::strcmp(p, kPPrecision) && offloadTier(memoryTier())) &&
                       !(!std::strcmp(p, kPMemory) && kMps);
@@ -982,6 +984,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return kFrameHolds[std::min(std::max(idx, 0), 4)];  // 0 = Auto
   }
 
+  // Decision 84: the model sees the frames last to first.
+  bool reverse() {
+    bool v = false;
+    reverse_->getValue(v);
+    return v;
+  }
+
   // Decision 63: the ROI box and Black Out Outside ROI change the matte, so they are part of the
   // key (two nodes on one source with different ROIs must not share mattes). Without an ROI (an
   // opaque alpha) the key is the old one, so earlier caches stay valid. Chunk Size and Merge are
@@ -1002,6 +1011,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     // Decisions 74/75; Off = the old key. Auto: one key part per threshold version.
     const int hold = frameHold();
     if (hold != 1) sig += "|hold=" + (hold == 0 ? std::string(kAutoHoldVersion) : std::to_string(hold));
+    if (reverse()) sig += "|dir=rev";  // decision 84; Forward = the old key
     const RoiState st = roiOverride ? *roiOverride : currentRoiState();
     if (st.valid) {
       if (st.active)
@@ -1393,9 +1403,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
                               std::to_string(std::time(nullptr));
     LogScope scope(nodeId_, jobId);
     const std::string input = stagingDir() + "/ltxag_job_" + jobId + "_in.bin";
-    LOGI("process: t=%g clip [%d,%d] %d frames, %s chunk(s), params %s", time, first, first + n - 1, n,
-         hold == 0 ? "auto" : std::to_string(chunks.size()).c_str(), sig.c_str());
+    LOGI("process: t=%g clip [%d,%d] %d frames, %s chunk(s), %s, params %s", time, first, first + n - 1, n,
+         hold == 0 ? "auto" : std::to_string(chunks.size()).c_str(), reverse() ? "reverse (last frame first)" : "forward",
+         sig.c_str());
 
+    // Decision 84: staged position s holds frame stagedOffset(s); keys and thumbs stay in frame order (the
+    // matte index), the manifest gets the keys in staged order (each matte lands under its own frame's key).
+    const bool rev = reverse();
     std::vector<std::string> keys(n);
     int w = 0, h = 0;
     const int cw = roi.box.w, ch = roi.box.h;  // what the model sees
@@ -1407,14 +1421,15 @@ class AlphaGenEffect : public OFX::ImageEffect {
     // (black stays near black after the colour conversion). run_plan.h, shared with the CLI.
     CropStager stager(roi.box, fullW, useRoi, roi.mask, analyzer.get());
     std::vector<double> motion(n, 0.0);
-    std::vector<float> thumbs;  // the run's matte index (80)
+    std::vector<float> thumbs(size_t(n) * kThumbSize);  // the run's matte index (80), in frame order
     const auto t0 = std::chrono::steady_clock::now();
-    for (int f = 0; f < n; ++f) {
-      if (!prepFrame(1, f, n, t0)) {
+    for (int s = 0; s < n; ++s) {
+      if (!prepFrame(1, s, n, t0)) {
         writer.close();
         unlink(input.c_str());
         return prepCancelled();
       }
+      const int f = stagedOffset(s, n, rev);
       std::unique_ptr<OFX::Image> img;
       try {
         img.reset(src_->fetchImage(double(first + f)));
@@ -1427,7 +1442,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return error("Flame did not provide source frame " + std::to_string(first + f) + ".");
       }
       const OfxRectI b = img->getBounds();
-      if (f == 0) {
+      if (s == 0) {
         w = b.x2 - b.x1, h = b.y2 - b.y1;
         LOGI("process: source %dx%d %s depth %d", w, h, img->getPixelComponentsProperty().c_str(),
              int(img->getPixelDepth()));
@@ -1451,10 +1466,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
         stager.row(row, static_cast<const float*>(img->getPixelAddress(b.x1, b.y2 - 1 - srcRow)), sc,
                    frame.data() + size_t(row) * cw * 3);
       }
-      if (analyzer) motion[f] = analyzer->endFrame();
+      if (analyzer) motion[s] = analyzer->endFrame();  // in the order the model sees (75)
       keys[f] = matteKey(hashImage(*img), sig);
       const std::vector<float> thumb = imageThumb(*img);
-      thumbs.insert(thumbs.end(), thumb.begin(), thumb.end());
+      std::copy(thumb.begin(), thumb.end(), thumbs.begin() + ptrdiff_t(f) * kThumbSize);
       if (!writer.writeFrame(frame.data(), err)) {
         writer.close();
         unlink(input.c_str());
@@ -1494,7 +1509,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
     ms.width = cw, ms.height = ch, ms.fullWidth = w, ms.fullHeight = h, ms.frames = n;
     ms.useRoi = useRoi, ms.roi = roi.box;
     ms.flowMerge = mergeMode == 1;
-    ms.chunks = chunks, ms.overlap = overlap, ms.keys = keys;
+    ms.chunks = chunks, ms.overlap = overlap;
+    for (int s = 0; s < n; ++s) ms.keys.push_back(keys[size_t(stagedOffset(s, n, rev))]);
+    ms.reverse = rev;
     ms.cacheRoot = root;
     ms.worker = resourcesDir() + (useDummy() ? "/worker/dummy_worker.py" : "/worker/ltx_worker.py");
     // Input Colour: the mode and the colourspace the host delivered the frames in (worker:
@@ -1793,6 +1810,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::Clip* dst_;
   OFX::ChoiceParam* chunkSize_;
   OFX::ChoiceParam* frameHold_;
+  OFX::BooleanParam* reverse_;
   OFX::ChoiceParam* memory_;
   OFX::ChoiceParam* legacyOffload_;
   OFX::ChoiceParam* merge_;
@@ -2067,6 +2085,11 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     for (const char* c : kFrameHoldNames) hold->appendOption(c);
     hold->setDefault(0);
     place(*hold, gMotion);
+    // Decision 84: a boolean (1 row): a choice takes 2, and the column also holds Range In / Out (85).
+    auto* rev = labelled(desc.defineBooleanParam(kPReverse), "Reverse",
+                         "Runs the clip backwards: use it when the subject is clearest at the end.");
+    rev->setDefault(false);
+    place(*rev, gMotion);
 
     // --- ROI (4 rows; decision 63): the matte is the picture's own alpha ---
     auto* gRoi = group("grpRoi", "ROI (Alpha)", main);

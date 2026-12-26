@@ -514,6 +514,11 @@ each node.
   motion inside it, so a rough garbage matte around the subject is enough. Changing the setting
   needs a new Process; the mattes of each setting are cached separately. `Off` (default) is
   right for most shots.
+- **Reverse** (off by default): runs the clip backwards through the model, last frame first.
+  Use it when the subject is clearest at the end of the shot, for example when it enters the
+  frame or is hidden at the start: starting where the subject is clear can help the model find it. Each
+  frame still gets its own matte. Changing it needs a new Process (the mattes are cached
+  separately).
 
 ### ROI (Alpha)
 

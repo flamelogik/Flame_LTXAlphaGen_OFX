@@ -80,7 +80,21 @@ static void testManifest() {
       s.memory = "fast", s.offload = "off", s.simVramGB = 0.0, s.simRamGB = 12.5, s.vramJson = "{\"x\":1}";
       s.flamePid = 4242, s.title = "LTX Alpha Gen - 200 frames";
       CHECK(manifestJson(s) == oldManifest(s));
+      // Decisions 84/85: reverse and first_frame are appended only when set (the defaults keep the old bytes).
+      s.reverse = true;
+      std::string want = oldManifest(s);
+      want.insert(want.size() - 1, ",\"reverse\":true");
+      CHECK(manifestJson(s) == want);
+      s.firstFrame = 37;
+      want.insert(want.size() - 1, ",\"first_frame\":37");
+      CHECK(manifestJson(s) == want);
     }
+  // Staged position s holds frame stagedOffset(s): a permutation, reversed only with reverse.
+  for (int s = 0; s < 7; ++s) {
+    CHECK(stagedOffset(s, 7, false) == s);
+    CHECK(stagedOffset(s, 7, true) == 6 - s);
+    CHECK(stagedOffset(stagedOffset(s, 7, true), 7, true) == s);
+  }
 }
 
 // The staging row loop of plugin.cpp process() before run_plan, for one row.

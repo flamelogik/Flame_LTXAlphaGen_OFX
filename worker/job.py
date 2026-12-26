@@ -21,7 +21,8 @@ Real worker (manifest has worker_python): talks to the RESIDENT worker server ov
 (ltx_worker.py --serve; decisions 11/19/33/55), starting it if none is running. Extra manifest
 fields: worker_socket, unload, flame_pid, colour ("Auto"|"Bypass"), colour_tag (the colourspace the
 host delivered; absent = ""), ocio_config, seed. holds[] (one per chunk, decisions
-74/75): the Frame Hold the worker applies; the progress weights chunks by model frames. offload
+74/75): the Frame Hold the worker applies; the progress weights chunks by model frames. reverse,
+first_frame (decisions 84/85; absent = false / 1): only for the frame numbers job.py shows (frame_number). offload
 ("off"|"ram"|"disk") and sim_vram_gb (decision 82; absent = "off" / 0): passed to the worker, a
 change restarts it; memory (the tier, "low" = rebuild the transformer per chunk like Unload). Dummy worker: one subprocess per job, as before.
 Progress window (user request 2026-10-11): the worker's "stage"/"step" lines drive a Tracker;
@@ -101,8 +102,9 @@ class Tracker:
 
     DECODE_PER_STEP = 1.4  # decode time / one step time before a chunk has finished (HD profile: 10.5 / 7.5 s)
 
-    def __init__(self, chunks: list, frames: int, holds: list | None = None) -> None:
+    def __init__(self, chunks: list, frames: int, holds: list | None = None, number=None) -> None:
         self.chunks, self.frames = chunks, frames
+        self.number = number or (lambda f: f + 1)  # staged frame -> the frame number the user sees (84/85)
         self.holds = list(holds) if holds else [1] * len(chunks)
         # A chunk costs its model frames: with a Frame Hold (74/75) a short chunk can cost as much
         # as a long one.
@@ -190,7 +192,7 @@ class Tracker:
                 return 0.0, f"{self.status} · {elapsed}"
             start, n = self.chunks[self.chunk]
             parts = [f"Chunk {self.chunk + 1}/{len(self.chunks)}",
-                     f"frames {start + 1}–{start + n} of {self.frames}"]
+                     f"frames {self.number(start)}–{self.number(start + n - 1)} of {self.frames}"]
             if self.holds[self.chunk] > 1:
                 parts.append(f"{self.holds[self.chunk]}x hold")
             if self.stage == "denoising":
@@ -201,6 +203,13 @@ class Tracker:
             left = self._left()
             parts.append(f"about {mmss(left)} left" if left is not None else "estimating time left")
             return self._fraction(), " · ".join(parts)
+
+
+def frame_number(m: dict):
+    """Staged frame -> the frame number the user sees: the manifest's first_frame (decision 85; absent = 1)
+    counted up, or down from the run's last frame with reverse (decision 84: staged frame 0 is the last)."""
+    first, n, rev = int(m.get("first_frame", 1)), int(m["frames"]), bool(m.get("reverse", False))
+    return (lambda f: first + n - 1 - f) if rev else (lambda f: first + f)
 
 
 def record_vram(m: dict, line: str, state: str) -> None:
@@ -535,7 +544,8 @@ def main() -> int:
     cache.mark_pending(root, keys, os.getpid())
     t_start = time.time()
     log.info(f"start: {m['frames']} frames {m['width']}x{m['height']}, chunks={chunks}, "
-             f"merge={merge} roi={roi} holds={m.get('holds')} precision={m['precision']} offload={m.get('offload', 'off')} unload={m.get('unload', True)} "
+             f"merge={merge} roi={roi} holds={m.get('holds')} reverse={m.get('reverse', False)} "
+             f"first_frame={m.get('first_frame', 1)} precision={m['precision']} offload={m.get('offload', 'off')} unload={m.get('unload', True)} "
              f"sim_vram_gb={m.get('sim_vram_gb', 0)} simulate={m['simulate']} sim_seconds={m['seconds']} "
              f"python={sys.executable} {sys.version.split()[0]} ui={ui}")
     cache.write_status(root, job_id, "running", "", chunks_done=0, chunks=len(chunks),
@@ -550,7 +560,8 @@ def main() -> int:
         signal.signal(signal.SIGTERM, on_signal)
         signal.signal(signal.SIGINT, on_signal)
     holds = m.get("holds") or [1] * len(chunks)
-    tracker = Tracker(chunks, len(keys), holds)
+    number = frame_number(m)
+    tracker = Tracker(chunks, len(keys), holds, number)
     ticking = threading.Event()
 
     def tick() -> None:

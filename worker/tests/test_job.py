@@ -191,6 +191,14 @@ class TrackerTest(unittest.TestCase):
         self.assertIn("about 1:44 left", text)  # 4 + 80 + 20
         self.assertAlmostEqual(frac, 0.5)
 
+    def test_frame_numbers_reverse_and_range(self):
+        # Decisions 84/85: staged frame 0 is the run's last frame with reverse; first_frame moves the numbers.
+        number = self.job.frame_number({"frames": 124, "reverse": True, "first_frame": 37})
+        t = self.job.Tracker([[0, 73], [61, 63]], 124, None, number)
+        t.on_stage(1, "preparing")
+        self.assertIn("Chunk 2/2 · frames 99–37 of 124 · preparing", t.render()[1])
+        self.assertEqual([self.job.frame_number({"frames": 10})(f) for f in (0, 9)], [1, 10])
+
 
 class RefreshMarkerTest(unittest.TestCase):
     def test_marker_only_for_flame(self):

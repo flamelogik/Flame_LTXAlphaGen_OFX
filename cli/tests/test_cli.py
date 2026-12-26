@@ -284,6 +284,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual((rec["plate_first"], rec["plate_last"]), (1001, 1040))
         self.assertEqual(rec["chunks"], [[0, 40, 1]])
         self.assertEqual(rec["settings"]["memory"], "fast")
+        self.assertEqual(rec["settings"]["direction"], "forward")
         self.assertEqual(rec["empty_frames"], [])
         box = rec["roi"]
         self.assertEqual(box[2] % 32, 0)
@@ -300,6 +301,24 @@ class CliTest(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.join(self.state, "cache")), [])
         self.assertTrue(os.path.getsize(os.path.join(self.state, "logs", "ltx-alphagen.log")) > 0)
         self.assertEqual(descendants_alive(self.state), [])
+
+    def test_reverse(self) -> None:
+        """Decision 84: --reverse stages last to first; every output keeps its own plate frame's matte."""
+        inp = os.path.join(self.dir, "in.ltxa")
+        frames = write_ltxa(inp, 640, 360, 50, 4)
+        rc, out, err = self.run_cli(*self.job_args(inp, "--hold", "1", "--chunk", "quarter", "--reverse"))
+        self.assertEqual(rc, 0, err)
+        rec = json.loads(out[-1])
+        self.assertEqual(rec["state"], "done")
+        self.assertEqual(rec["settings"]["direction"], "reverse")
+        self.assertEqual(len(rec["chunks"]), 2)
+        want = dummy_matte(frames, rec["roi"])
+        for f in range(50):
+            got = read_matte(os.path.join(self.out, f"m.{1001 + f:04d}.matte"))
+            np.testing.assert_allclose(got, want[f], atol=1e-3, err_msg=f"frame {f}")
+        log = slurp(os.path.join(self.state, "logs", "ltx-alphagen.log"), "r")
+        self.assertIn("(reverse, last frame first)", log)
+        self.assertIn("reverse=True first_frame=1001", log)
 
     def test_formats_and_limit(self) -> None:
         inp = os.path.join(self.dir, "in.ltxa")
