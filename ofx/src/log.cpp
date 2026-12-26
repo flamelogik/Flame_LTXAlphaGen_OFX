@@ -59,18 +59,27 @@ long threadId() {
 }
 }  // namespace
 
+namespace {
+std::string gLogDir;  // setLogDir (CLI only)
+}  // namespace
+
+void setLogDir(const std::string& dir) { gLogDir = dir; }
+
 std::string logDir() {
+  if (!gLogDir.empty()) return gLogDir;
   const char* home = std::getenv("HOME");
   return std::string(home ? home : "/tmp") + "/.cache/ltx-alphagen/logs";
 }
 
 std::string logPath() { return logDir() + "/ltx-alphagen.log"; }
 
-void logConfigure() {
+void logConfigure() { logConfigureWith(nullptr); }
+
+void logConfigureWith(const UserConfig* config) {
   LogLevel l = LogLevel::Info;
   const char* env = std::getenv("LTXAG_LOG_LEVEL");
   if (!(env && parseLevel(env, l))) {
-    const UserConfig cfg = loadUserConfig();
+    const UserConfig cfg = config ? *config : loadUserConfig();
     if (cfg.count("log_level")) parseLevel(cfg.at("log_level"), l);
   }
   setLogLevel(l);

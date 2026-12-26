@@ -1,6 +1,6 @@
 """Background processing job (decision 35). Launched detached by the OFX Process button.
 
-  python -I -B job.py <manifest.json> [--no-ui]
+  python -I -B job.py <manifest.json> [--no-ui] [--events]
 
 The shim has already staged every source frame in its staging folder (the manifest's folder,
 /dev/shm on Linux; decision 64) and computed each frame's
@@ -30,6 +30,9 @@ so the elapsed time proves the job is alive even in stages without steps. The ti
 once two denoising steps are timed (step 1 includes the transformer build).
 VRAM log (decision 56): the manifest's "vram" (the plugin's preflight numbers) plus the worker's
 "vram" line give estimate vs actual; one line in the log and one row in logs/vram_stats.csv.
+Headless CLI (ltxag-run, cli/CLAUDE.md): --events prints machine lines on stdout ("ltxag stage|step|
+chunk_done|progress|vram ...") and makes SIGTERM/SIGINT a Cancel; $LTXAG_STATE_DIR (set by the CLI) moves
+the log and the refresh folder under it and no refresh marker is written (no Flame).
 """
 
 from __future__ import annotations
@@ -63,6 +66,7 @@ class Progress:
         self.win = oslayer.ProgressWindow(title, 560, enabled)
         self.finished = False
         self.lock = threading.Lock()  # the main loop and the 1 s ticker both write
+        self.stop = threading.Event()  # --events: SIGTERM/SIGINT from the CLI, handled as Cancel
 
     def update(self, frac: float, text: str) -> None:
         with self.lock:
@@ -74,7 +78,7 @@ class Progress:
                 pass
 
     def cancelled(self) -> bool:
-        return not self.finished and self.win.gone()
+        return not self.finished and (self.stop.is_set() or self.win.gone())
 
     def close(self) -> None:
         with self.lock:
@@ -174,6 +178,11 @@ class Tracker:
         later = sum((pre + steps * step + post) * c / cost_cur for c in self.cost[self.chunk + 1:])
         return cur + later
 
+    def eta(self) -> tuple[float, float | None]:
+        """(fraction, seconds left or None), for the CLI's progress lines."""
+        with self.lock:
+            return self._fraction(), self._left()
+
     def render(self) -> tuple[float, str]:
         with self.lock:
             elapsed = f"{mmss(time.time() - self.t0)} elapsed"
@@ -237,7 +246,19 @@ def record_vram(m: dict, line: str, state: str) -> None:
         log.warn(f"could not write {path}: {exc}")
 
 
-REFRESH_DIR = os.path.expanduser("~/.cache/ltx-alphagen/run/refresh")
+STATE_DIR = os.environ.get("LTXAG_STATE_DIR", "")  # the headless CLI's state folder ("" = the plugin)
+REFRESH_DIR = (os.path.join(STATE_DIR, "run", "refresh") if STATE_DIR
+               else os.path.expanduser("~/.cache/ltx-alphagen/run/refresh"))
+
+
+def emit(*parts: object) -> None:
+    """--events: one machine line on stdout for the CLI (cli/ltxag_run.cpp)."""
+    if EVENTS:
+        sys.stdout.write("ltxag " + " ".join(str(p) for p in parts) + "\n")
+        sys.stdout.flush()
+
+
+EVENTS = False
 
 
 def started_by_flame(pid: int) -> bool:
@@ -496,8 +517,10 @@ class ResidentChannel:
 
 
 def main() -> int:
+    global EVENTS
     manifest_path = sys.argv[1]
     ui = "--no-ui" not in sys.argv
+    EVENTS = "--events" in sys.argv
     with open(manifest_path) as f:
         m = json.load(f)
     job_id, root = m["job_id"], m["cache_root"]
@@ -519,6 +542,13 @@ def main() -> int:
                        frames_done=0, frames=len(keys))
 
     progress = Progress(m.get("title", "LTX Alpha Gen"), ui)
+    if EVENTS:  # the CLI cancels with SIGTERM (or a Ctrl-C reaching us): a Cancel, with the usual cleanup
+        def on_signal(signum, frame) -> None:  # noqa: ANN001, ARG001
+            log.info(f"signal {signum}: cancelling")
+            progress.stop.set()
+
+        signal.signal(signal.SIGTERM, on_signal)
+        signal.signal(signal.SIGINT, on_signal)
     holds = m.get("holds") or [1] * len(chunks)
     tracker = Tracker(chunks, len(keys), holds)
     ticking = threading.Event()
@@ -526,6 +556,9 @@ def main() -> int:
     def tick() -> None:
         while not ticking.wait(1.0):
             progress.update(*tracker.render())
+            if EVENTS:
+                frac, left = tracker.eta()
+                emit("progress", f"{frac:.4f}", -1 if left is None else round(left))
 
     threading.Thread(target=tick, daemon=True).start()
     state, message = "failed", "worker exited without a result"
@@ -577,7 +610,8 @@ def main() -> int:
 
     while channel is not None:
         if progress.cancelled():
-            log.info("cancel pressed in the progress window: killing worker")
+            log.info("cancel pressed in the progress window: killing worker" if not progress.stop.is_set()
+                     else "cancel requested by signal: killing worker")
             channel.kill()
             state, message = "cancelled", "cancelled by user"
             break
@@ -601,10 +635,13 @@ def main() -> int:
         elif line.startswith("stage "):
             _, i, name = line.split(" ", 2)
             tracker.on_stage(int(i), name)
+            emit("stage", i, name)
         elif line.startswith("step "):
             tracker.on_step(*(int(v) for v in line.split()[1:4]))
+            emit(line)
         elif line.startswith("vram "):
             vram_line = line
+            emit(line)
         elif line.startswith("chunk_done "):
             i = int(line.split()[1])
             tracker.on_chunk_done(i)
@@ -618,6 +655,7 @@ def main() -> int:
                 js, jn = chunks[j]
                 if all(f in finished for f in range(js, js + jn)):
                     del results[j]
+            emit("chunk_done", i, f"{len(finished)}/{len(keys)}")
             log.info(f"chunk {i + 1}/{len(chunks)} done in {time.time() - t_chunk:.1f} s; "
                      f"{len(finished)}/{len(keys)} frames cached")
             t_chunk = time.time()
@@ -646,7 +684,7 @@ def main() -> int:
             os.unlink(p)
         except FileNotFoundError:
             pass
-    if started_by_flame(m.get("flame_pid", 0)):
+    if not STATE_DIR and started_by_flame(m.get("flame_pid", 0)):
         signal_refresh(job_id, m.get("node_id", "-"), state)
     summary = (f"end: {state} {message} ({len(finished)}/{len(keys)} frames cached, "
                f"{channel.exit_text() if channel else 'no worker'}, {time.time() - t_start:.1f} s)")

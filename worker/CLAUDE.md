@@ -10,6 +10,9 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   contrib frame_keys cache_root worker [worker_python worker_args worker_socket model_dir unload
   colour ocio_config seed] seconds simulate precision vram flame_pid title`, plus `merge`
   ("smooth"|"flow"), `full_width full_height`, `roi` [x,y,w,h] (with an ROI, `width/height` = crop).
+- CLI mode (decision 83, `cli/CLAUDE.md`): `job.py --events` prints `ltxag stage/step/vram/chunk_done/progress`
+  lines and turns SIGTERM/SIGINT into Cancel; with `LTXAG_STATE_DIR` set, the log goes to `<state>/logs/`, the config
+  comes only from `LTXAG_CONFIG` and no refresh marker is written. `cli_export.py` writes matte/png16/exr.
 - `ltx_worker.py`: the real worker. `dummy_worker.py`: a luminance "matte" with `--simulate
   oom|crash|hang`, same line protocol.
 - `ltxag_worker/{padding,transport,cache,log,colour,morph,oslayer,fp16}.py`,

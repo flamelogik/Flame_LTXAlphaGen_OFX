@@ -5,6 +5,8 @@ ofx/src/log.cpp, so the plugin, job, worker and helper interleave in one timelin
 
 Level: $LTXAG_LOG_LEVEL, else log_level in the user config, else info. Rotation is done
 only by the plugin at load. Logging never raises.
+Headless CLI (cli/CLAUDE.md): $LTXAG_STATE_DIR moves the log to <state>/logs and $LTXAG_CONFIG names the
+config file; both unset (the plugin) = the paths above.
 """
 
 from __future__ import annotations
@@ -15,10 +17,15 @@ import time
 
 LEVELS = {"debug": 0, "info": 1, "warn": 2, "error": 3}
 _NAMES = {0: "DEBUG", 1: "INFO ", 2: "WARN ", 3: "ERROR"}
-CONFIG = os.path.expanduser("~/.config/ltx-alphagen/config.conf")
+# The CLI never falls back to the home folder: its config is $LTXAG_CONFIG or none.
+CONFIG = os.environ.get("LTXAG_CONFIG") or ("" if os.environ.get("LTXAG_STATE_DIR")
+                                           else os.path.expanduser("~/.config/ltx-alphagen/config.conf"))
 
 
 def log_path() -> str:
+    state = os.environ.get("LTXAG_STATE_DIR")
+    if state:
+        return os.path.join(state, "logs", "ltx-alphagen.log")
     return os.path.expanduser("~/.cache/ltx-alphagen/logs/ltx-alphagen.log")
 
 

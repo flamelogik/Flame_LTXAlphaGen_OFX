@@ -75,6 +75,7 @@ target_include_directories(ltxag_core PUBLIC ofx/src)
 
 add_library(${BUNDLE_NAME} MODULE
   ofx/src/plugin.cpp
+  ofx/src/run_plan.cpp
   ofx/src/log.cpp
   ofx/src/user_config.cpp
   ${LTXAG_PLATFORM_SOURCES}
@@ -123,6 +124,17 @@ set_target_properties(${BUNDLE_NAME} PROPERTIES
   PREFIX "" SUFFIX ".ofx"
   LIBRARY_OUTPUT_DIRECTORY ${BUNDLE_DIR}/Contents/${LTXAG_ARCH_DIR})
 
+# The headless CLI (cli/CLAUDE.md): the plugin's planning code (run_plan.cpp) in a command-line tool,
+# installed as <bundle>/Contents/Resources/bin/ltxag-run (copied there by bundle_resources).
+add_executable(ltxag_run cli/ltxag_run.cpp ofx/src/run_plan.cpp ofx/src/log.cpp ofx/src/user_config.cpp
+  ofx/src/transport.cpp ofx/src/process.cpp ofx/src/cache.cpp ofx/src/matte_index.cpp ${LTXAG_PLATFORM_SOURCES})
+target_link_libraries(ltxag_run PRIVATE ltxag_core ${LTXAG_PLATFORM_LIBS} pthread)
+target_include_directories(ltxag_run PRIVATE ofx/src cli)
+target_compile_definitions(ltxag_run PRIVATE LTXAG_DEV_BUILD=$<BOOL:${LTXAG_DEV_BUILD}>
+  LTXAG_VERSION="${LTXAG_VERSION}" LTXAG_GIT="${LTXAG_GIT}")
+target_compile_options(ltxag_run PRIVATE -Wall -Wextra)
+set_target_properties(ltxag_run PROPERTIES OUTPUT_NAME ltxag-run RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
 # Python worker and Model Page helper go into the bundle's Resources
 # (refreshed on every build, not only when the .ofx relinks).
 add_custom_target(bundle_resources ALL
@@ -132,7 +144,7 @@ add_custom_target(bundle_resources ALL
           ${BUNDLE_DIR}/Contents/Resources/worker/ltxag_worker
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/worker/dummy_worker.py
           ${CMAKE_SOURCE_DIR}/worker/job.py ${CMAKE_SOURCE_DIR}/worker/ltx_worker.py
-          ${CMAKE_SOURCE_DIR}/worker/prep_window.py
+          ${CMAKE_SOURCE_DIR}/worker/prep_window.py ${CMAKE_SOURCE_DIR}/worker/cli_export.py
           ${BUNDLE_DIR}/Contents/Resources/worker/
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/helper
           ${BUNDLE_DIR}/Contents/Resources/helper
@@ -140,7 +152,9 @@ add_custom_target(bundle_resources ALL
           ${BUNDLE_DIR}/Contents/Resources/licence.txt
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/flame_hook
           ${BUNDLE_DIR}/Contents/Resources/flame_hook
-  DEPENDS ${BUNDLE_NAME})
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${BUNDLE_DIR}/Contents/Resources/bin
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ltxag_run> ${BUNDLE_DIR}/Contents/Resources/bin/ltxag-run
+  DEPENDS ${BUNDLE_NAME} ltxag_run)
 
 enable_testing()
 # Python used by the worker tests; needs numpy importable in isolated mode (-I),
@@ -194,6 +208,20 @@ add_test(NAME motion COMMAND test_motion)
 add_executable(test_prep_status ofx/tests/test_prep_status.cpp)
 target_link_libraries(test_prep_status PRIVATE ltxag_core)
 add_test(NAME prep_status COMMAND test_prep_status)
+
+# The CLI (cli/CLAUDE.md): the shared planning code against the plugin's former inline code and the CLI's
+# --estimate; the CLI end to end with the dummy worker (needs WORKER_TEST_PYTHON with numpy).
+add_executable(test_run_plan cli/tests/test_run_plan.cpp ofx/src/run_plan.cpp ofx/src/log.cpp ofx/src/user_config.cpp
+  ofx/src/cache.cpp ofx/src/transport.cpp ofx/src/matte_index.cpp ofx/src/process.cpp ${LTXAG_PLATFORM_SOURCES})
+target_link_libraries(test_run_plan PRIVATE ltxag_core ${LTXAG_PLATFORM_LIBS} pthread)
+target_include_directories(test_run_plan PRIVATE ofx/src)
+target_compile_definitions(test_run_plan PRIVATE LTXAG_DEV_BUILD=$<BOOL:${LTXAG_DEV_BUILD}>)
+add_dependencies(test_run_plan bundle_resources)
+add_test(NAME run_plan COMMAND test_run_plan ${BUNDLE_DIR}/Contents/Resources/bin/ltxag-run)
+add_test(NAME cli
+  COMMAND ${WORKER_TEST_PYTHON} -B -m unittest discover -s ${CMAKE_SOURCE_DIR}/cli/tests -p "test_*.py")
+set_tests_properties(cli PROPERTIES ENVIRONMENT
+  "LTXAG_RUN=${BUNDLE_DIR}/Contents/Resources/bin/ltxag-run;LTXAG_TEST_JOB_PYTHON=${WORKER_TEST_PYTHON}")
 
 # System test host (systest/README.md): loads the bundle like Flame and runs end-to-end
 # scenarios. Not a ctest: it needs the isolated HOME and fake windows of systest/run_systest.sh.

@@ -5,6 +5,7 @@
 // Logging never throws and never blocks rendering; a failed write is dropped.
 #pragma once
 
+#include <map>
 #include <string>
 
 namespace ltxag {
@@ -12,10 +13,14 @@ namespace ltxag {
 enum class LogLevel { Debug = 0, Info = 1, Warn = 2, Error = 3 };
 
 std::string logDir();
+// The headless CLI logs into its state folder (cli/CLAUDE.md); "" = the default above.
+void setLogDir(const std::string& dir);
 std::string logPath();
 
 // Level from $LTXAG_LOG_LEVEL, else the user config key log_level, else info.
 void logConfigure();
+// The same with a given config (the CLI's --config); null = the user config.
+void logConfigureWith(const std::map<std::string, std::string>* config);
 void setLogLevel(LogLevel level);
 LogLevel logLevel();
 bool logEnabled(LogLevel level);

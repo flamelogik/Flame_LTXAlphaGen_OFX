@@ -59,3 +59,7 @@ CLAUDE.local.md
 *~
 .DS_Store
 .agent-status/
+
+# --- Local notes and test footage (client media): never commit ---
+docs.local/
+testdata.local/
