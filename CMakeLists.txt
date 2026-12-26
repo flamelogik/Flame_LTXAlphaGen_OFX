@@ -22,8 +22,9 @@ option(LTXAG_DEV_BUILD "Prototype/test build: Prototype page, bypassable licence
 # 1.0.1 = one Process at a time (78), preparing window (79), per-run matte index (80): fixes #1;
 # 1.1.1 = torchaudio hash refresh in the runtime lockfile (#12).
 # 1.1.0 = Memory tiers Auto / Fast / Balanced / Low Memory with weight offload for small GPUs (82), new tab layout).
+# 1.2.0 = ltxag-run command line (83), Reverse (84), Range In / Out (85), empty-chunk warning (86).
 # Also the OFX plugin version (major.minor) and the release package name.
-set(LTXAG_VERSION "1.1.1")
+set(LTXAG_VERSION "1.2.0")
 string(REPLACE "." ";" LTXAG_VERSION_PARTS "${LTXAG_VERSION}")
 list(GET LTXAG_VERSION_PARTS 0 LTXAG_VERSION_MAJOR)
 list(GET LTXAG_VERSION_PARTS 1 LTXAG_VERSION_MINOR)

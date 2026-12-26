@@ -5,6 +5,24 @@ the hardware test results are on the [releases page](https://github.com/flamelog
 To upgrade: quit Flame, run `install.sh` from the new package, start Flame. Your models, settings
 and cached mattes are kept unless a release says otherwise.
 
+## 1.2.0 (unreleased)
+
+- **Reverse** (Frames column, issue #9): runs the clip backwards through the model, last frame first.
+  Use it when the subject is clearest at the end of the shot. Each frame keeps its own matte.
+- **Range In** / **Range Out** (Frames column, issue #8): process only part of the clip. Frames are
+  counted from 1 at the clip's first frame; 0 means from the start / to the end, so existing nodes
+  process the whole clip as before. Only the range is read, so the ROI crop and the Auto Frame Hold
+  are measured over it. Frames outside the range get a black matte; frames a widened range adds show
+  `NOT PROCESSED` until the next Process.
+- **Empty-chunk warning**: when the model returns an all-black matte for a whole chunk (a small,
+  hidden or departing subject), the job still finishes, but the Status says so
+  (`Done: 160 frames, 1 empty chunk`) and the node's footer names the chunk and its frames, with
+  what to try.
+- The column that held Frame Hold is now called **Frames**.
+- **`ltxag-run`**, a command line in the bundle (`Contents/Resources/bin/ltxag-run`) that makes the
+  same mattes as Process from a frame file, without Flame: for pipeline tools on Linux GPU machines.
+  `ltxag-run --help` lists its options (including `--reverse`); it reports a JSON record per run.
+
 ## 1.1.1 (2026-12-26)
 
 - Fixes a fresh Linux install, which failed in Setup's Download with "Hash mismatch for

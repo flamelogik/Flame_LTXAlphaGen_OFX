@@ -163,28 +163,20 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   thresholds). Log: motion median/max and the plan (`start+len@kx`), DEBUG motion per frame.
   System test `auto_hold`: 60 px jumps → 1x + 4x chunks; a slow clip → the Off plan. Thresholds
   from synthetic data only; OPEN: a tracked-camera case, real footage.
-- **84. Reverse** (PROPOSED, user 2026-12-26, issue #9): boolean `reverse` in the Frames column (a choice takes
-  2 rows and the column also holds Range In / Out, 85). The model sees the run's frames last to first: staged
-  position s holds frame `stagedOffset(s, n, rev)` (run_plan.h); chunks, contributions, motion (so Auto hold
-  plans on the model's order) and the manifest's `frame_keys` are in staged order, the matte index (80) and
-  the pending markers in frame order, so each matte lands under its own frame's key and render is unchanged.
-  Key `|dir=rev` after the hold part (Forward = the old key); manifest `reverse` only when on (job.py's frame
-  numbers). Fetching frames backwards from Flame: speed UNVERIFIED. Systest `reverse`, CLI `--reverse`.
-- **85. Range In / Range Out** (PROPOSED, user 2026-12-26, issue #8: black outside, two int fields): numbers
-  count from 1 at the clip's first frame (OFX time − clip start + 1; Flame's OFX time starts at 0 = Batch
-  frame 1, so with a Batch that starts at frame 1 they are Flame's frame numbers: other Batch start frames
-  UNVERIFIED); 0 = from the start / to the end, so no on/off switch (no row left, and a new node is as
-  before). `resolveRange` (run_plan.h): clamped to the clip; In after Out or after the clip's end = an error
-  dialog before anything is read. Process reads, ROI-scans, motion-analyses, stages and processes the range
-  only (the ROI union and Auto hold cover it); the matte index (80) records it (`first`, count). Render:
-  outside the current range = a black matte (image output = the plain source, Bypass black), footer note
-  (message level), never NOT PROCESSED or 71; inside it but outside the run's index (range grew) = NOT
-  PROCESSED marker, warning, render not failed; a narrower range needs no Process. Not in the cache key (like
-  Chunk Size: Process writes every frame of the range). A re-Process of another range is a new run: only its
-  range's mattes are used; earlier mattes are not deleted (the sweep ages them out) but not used by the node
-  either, so going back to a wider range needs a Process. Status "Processing frames a-b", ROI field
-  "Crop WxH, frames a-b" (31 characters at four-digit numbers: may be cut). CLI: no `--range` (cli/CLAUDE.md).
-  Systest `range`, ctest `run_plan` (resolveRange).
+- **84. Reverse** (PROPOSED, user 2026-12-26, issue #9): boolean `reverse` (a choice needs 2 rows; the column
+  also holds Range In / Out). Staged position s holds frame `stagedOffset(s, n, rev)` (run_plan.h): chunks,
+  contributions, motion (Auto hold) and the manifest's `frame_keys` in staged order; index and pending markers
+  in frame order, so render is unchanged. Key `|dir=rev` (Forward = the old key); manifest `reverse` only when
+  on. Fetch speed backwards in Flame UNVERIFIED. Systest `reverse`, CLI `--reverse`.
+- **85. Range In / Range Out** (PROPOSED, user 2026-12-26, issue #8: black outside, two int fields): counted
+  from 1 at the clip's first frame (= Flame's Batch frame when the Batch starts at 1: OFX time 0 = frame 1;
+  other start frames UNVERIFIED); 0 = from the start / to the end (no switch: no row left; new nodes as before).
+  `resolveRange` (run_plan.h) clamps; In after Out or after the clip = an error before anything is read. Only
+  the range is fetched, ROI-scanned, motion-analysed, staged and processed; the index (80) records it. Render:
+  outside the current range = black matte (image = plain source), a message-level footer; inside but outside
+  the run's index (range grew) = NOT PROCESSED marker, not failed; narrowing needs no Process. Not in the key
+  (like Chunk Size). Another range = a new run using only its mattes (older ones age out, not deleted).
+  Status / ROI field show "frames a-b" (may be cut at four-digit numbers). No CLI flag. Systest `range`.
 - **62.** Merge: **Smooth** (default) = crossfade weights shaped by smoothstep
   (`frameContributions(..., smooth)`), computed here; **Flow Warp** is done by job.py
   (`worker/CLAUDE.md`). Not in the cache key.
