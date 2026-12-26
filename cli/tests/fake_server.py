@@ -1,6 +1,7 @@
 """A stand-in for `ltx_worker.py --serve` that makes the dummy worker's luminance "mattes" (no torch), so the
 CLI's real-worker path (resident server in the state folder, Unload, flame_pid, cancel) runs without a GPU.
 ltxag-run uses it when $LTXAG_TEST_WORKER names it (test hook). Seconds per denoising step: $FAKE_STEP_S.
+$LTXAG_DUMMY_EMPTY_OVER as for the dummy; $FAKE_LOG: one JSON line per request (pid, chunks, unload).
 """
 
 import argparse
@@ -57,6 +58,11 @@ def main() -> int:
             f = conn.makefile("rwb", buffering=0)
             req = json.loads(f.readline().decode() or "{}")
             info("busy")
+            if os.environ.get("FAKE_LOG"):  # decision 87 tests: which server ran which request
+                with open(os.environ["FAKE_LOG"], "a") as log:
+                    log.write(json.dumps({"pid": os.getpid(), "chunks": req["chunks"],
+                                          "unload": req.get("unload", True)}) + "\n")
+            empty_over = int(os.environ.get("LTXAG_DUMMY_EMPTY_OVER", "0") or 0) or 1 << 30
             for i, (start, n) in enumerate(req["chunks"]):
                 frames = transport.read_frames_range(req["in"], start, n)
                 f.write(f"stage {i} denoising\n".encode())
@@ -65,12 +71,15 @@ def main() -> int:
                     f.write(f"step {i} {k + 1} 8\n".encode())
                 rgb = frames.astype(np.float32)
                 luma = np.clip(rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722, 0.0, 1.0)
+                if n > empty_over:  # as dummy_worker.py: long chunks come back empty
+                    luma[:] = 0.0
                 transport.write_mattes(f"{req['out_prefix']}_{i}.bin", luma)
                 f.write(f"chunk_done {i}\n".encode())
             f.write(b"vram 20.5 3.0 4.0 0.0 fake\n")
             leaving = req.get("unload", True)
             info("exiting" if leaving else "ready")
             f.write(b"done\n")
+            f.close()  # as the real server's handle(): its file goes with the call, so the client sees EOF
             if leaving:
                 break
     srv.close()

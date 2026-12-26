@@ -14,6 +14,7 @@ so the real model loads once per job):
     done
     error <kind> <text>           kind: oom | input | internal
 The "matte" is the Rec.709 luminance, computed on padded frames and cropped back.
+Test hook: $LTXAG_DUMMY_EMPTY_OVER=N makes every chunk longer than N frames come back black (empty-chunk retry, 87).
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ def main() -> int:
     say("info", f"precision={args.precision} offload={args.offload} simulate={args.simulate} chunks={len(chunks)}")
 
     step_s = args.seconds / (DENOISE_STEPS + 2)
+    empty_over = int(os.environ.get("LTXAG_DUMMY_EMPTY_OVER", "0") or 0) or 1 << 30  # tests only
 
     say("progress", 0.0, "loading model (simulated)")
     time.sleep(step_s)
@@ -94,6 +96,8 @@ def main() -> int:
         say("stage", i, "decoding")
         rgb = padded.astype(np.float32)
         luma = np.clip(rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722, 0.0, 1.0)
+        if length > empty_over:  # test hook (decision 87): long chunks come back empty, as the model did (#11)
+            luma[:] = 0.0
         transport.write_mattes(f"{args.out_prefix}_{i}.bin", padding.crop(luma, n, top, left, h, w))
         say("chunk_done", i)
     say("done")

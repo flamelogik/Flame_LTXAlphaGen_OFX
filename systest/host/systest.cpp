@@ -157,6 +157,7 @@ struct Scene {
   AlphaMode alpha;
   double size = 1.0;  // < 1: a smaller subject that moves less (leaves room for an ROI crop)
   double jump = 0.0;  // > 0: in the second half the disc jumps this many px back and forth per frame
+  int emptyBefore = 0;  // AlphaMode::Roi: frames before this one have an empty alpha (Follow Subject, 87)
   // Disc of frame f: centre and radius (pixels, row 0 = top).
   void disc(int f, double& cx, double& cy, double& r) const {
     const double t = double(f) / std::max(1, n - 1);
@@ -190,7 +191,9 @@ struct Scene {
         const float fg[3] = {0.85f, 0.55f, 0.40f};
         float* p = &px[(size_t(y) * w + x) * 4];
         for (int k = 0; k < 3; ++k) p[k] = rgb[k] * (1 - a) + fg[k] * a;
-        p[3] = alpha == AlphaMode::Opaque ? 1.0f : alpha == AlphaMode::Empty ? 0.0f : roiAlpha(f, x, y);
+        p[3] = alpha == AlphaMode::Opaque                         ? 1.0f
+               : alpha == AlphaMode::Empty || f < emptyBefore ? 0.0f
+                                                                 : roiAlpha(f, x, y);
       }
   }
   FrameSource source() const {
@@ -409,7 +412,7 @@ const std::vector<std::string> kExpectedParams = {
     "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "mergeMode", "roiMargin",
     "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "simSeconds",
     "simulate", "simNeedGB", "pythonPath", "enforceGate", "autoRefresh", "useDummy", "initialized", "nodeId",
-    "refreshTick", "roiState", "version", "memoryTier", "offload", "reverse", "rangeIn", "rangeOut"};
+    "refreshTick", "roiState", "version", "memoryTier", "offload", "reverse", "rangeIn", "rangeOut", "roiFollow"};
 
 void testDescribe(Ctx& c) {
   OfxPlugin* p = c.host->plugin();
@@ -1019,6 +1022,55 @@ void testRoi(Ctx& c) {
   auto e = c.node(empty);
   j = runJob(*e, c.jobTimeout());
   CHECK(j.state == "none" && contains(j.message, "source alpha is empty"), "empty alpha refused: " + j.message);
+}
+
+// Decision 87: Follow Subject. A disc panning across a wide frame, its alpha empty on the first frames: a
+// 512-wide crop moves with it (each frame's matte = the dummy's luma inside its own crop, black outside), the
+// empty frames are not processed and render black with a note, Auto chunks are Quarter, the key changes.
+void testFollow(Ctx& c) {
+  c.readyConfig();
+  Scene sc{1600, 400, 40, AlphaMode::Roi, 0.5};
+  sc.emptyBefore = 5;
+  auto in = c.node(sc);
+  c.readyConfig(in.get());
+  in->setBool("roiFollow", true);
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "follow job " + j.state + " " + j.message);
+  CHECK(jsonField(j.json, "frames_done") == "35", "35 frames processed: " + jsonField(j.json, "frames_done"));
+  CHECK(in->getString("roiInfo") == "Follow 512x400, 5 empty", "ROI field: " + in->getString("roiInfo"));
+  CHECK(in->getString("roiState").rfind("2,", 0) == 0, "roiState records a follow crop: " + in->getString("roiState"));
+  const std::string log = readFile(home() + "/.cache/ltx-alphagen/logs/ltx-alphagen.log");
+  CHECK(contains(log, "follow subject: Chunk Size Auto takes Quarter"), "Auto chunks are Quarter");
+  CHECK(contains(log, "follow subject: 35 of 40 frames staged in 1 segment(s); empty-chunk retry on"), "follow log");
+  int lastX = -1;
+  for (int f : {5, 12, 22, 39}) {
+    const Rendered r = in->render(f);
+    int x0 = r.w, x1 = -1, y0 = r.h, y1 = -1;  // the crop = where the matte is not 0 (the background has luma)
+    for (int y = 0; y < r.h; ++y)
+      for (int x = 0; x < r.w; ++x)
+        if (r.px(x, y)[3] > 0.0f) x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+    CHECK(x1 - x0 + 1 == 512 && y0 == 0 && y1 == 399, "frame " + std::to_string(f) + " crop " + std::to_string(x0) +
+                                                           "-" + std::to_string(x1));
+    double cx, cy, rad;
+    sc.disc(f, cx, cy, rad);
+    CHECK(x0 <= cx - 1.4 * rad && x1 >= cx + 1.4 * rad, "frame " + std::to_string(f) + ": the ROI is inside its crop");
+    CHECK(x0 >= lastX, "the crop follows the pan");
+    lastX = x0;
+    checkMatte(r, sc, f, [&](const float* s, int x, int) { return x >= x0 && x <= x1 ? luma(s) : 0.0f; }, 4e-3f,
+               "follow frame " + std::to_string(f));
+    CHECK(in->persistent.empty(), "follow frame footer: " + in->persistent);
+  }
+  CHECK(lastX > 0, "the crop moved");
+  for (int f : {0, 4}) {
+    checkMatte(in->render(f), sc, f, [](const float*, int, int) { return 0.0f; }, 0.0f,
+               "empty alpha t=" + std::to_string(f));
+    CHECK(contains(in->persistent, "Empty alpha"), "empty alpha footer: " + in->persistent);
+  }
+  // Follow Subject is part of the key: switched off, the follow mattes no longer count.
+  in->setBool("roiFollow", false);
+  checkFailed(in->render(20), "Follow Subject switched off");
+  in->setBool("roiFollow", true);
+  checkClean(*in);
 }
 
 void testCancel(Ctx& c) {
@@ -1750,7 +1802,7 @@ int main(int argc, char** argv) {
       {"not_processed", testNotProcessed}, {"process_chunks_merge_purge", testProcess},
       {"auto_hold", testAutoHold},    {"reverse", testReverse},          {"range", testRange},              {"empty_chunk", testEmptyChunk},
       {"source_changed", testSourceChanged},
-      {"roi", testRoi},               {"cancel", testCancel},            {"failures", testFailures},
+      {"roi", testRoi},               {"follow", testFollow},            {"cancel", testCancel},            {"failures", testFailures},
       {"too_large", testTooLarge},    {"memory_warning", testMemoryWarning}, {"prep_window", testPrepWindow},
       {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8}, {"memory_tiers", testMemoryTiers},
       {"collect_logs", testCollectLogs}};

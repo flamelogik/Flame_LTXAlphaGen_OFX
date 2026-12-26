@@ -245,6 +245,52 @@ std::string roiEmptyMessage() {
          " in any frame), so there is no ROI.";
 }
 
+std::vector<int> stagedFrames(int n, bool reverse, const std::vector<char>* empty) {
+  std::vector<int> out;
+  out.reserve(size_t(n));
+  for (int s = 0; s < n; ++s) {
+    const int f = stagedOffset(s, n, reverse);
+    if (!empty || !(*empty)[size_t(f)]) out.push_back(f);
+  }
+  return out;
+}
+
+std::vector<int> segmentLengths(const std::vector<int>& staged) {
+  std::vector<int> lens;
+  for (size_t s = 0; s < staged.size(); ++s) {
+    if (s == 0 || std::abs(staged[s] - staged[s - 1]) != 1)
+      lens.push_back(1);
+    else
+      ++lens.back();
+  }
+  return lens;
+}
+
+std::vector<Chunk> planSegments(const std::vector<int>& segLens, int sizeIdx, int hold, int overlap,
+                                const std::vector<double>& motion) {
+  std::vector<Chunk> out;
+  int start = 0;
+  for (int len : segLens) {
+    std::vector<Chunk> seg;
+    if (hold == 0) {  // motion[start] is the jump from the previous segment: autoHolds ignores motion[0]
+      seg = planAutoChunks(autoHolds(std::vector<double>(motion.begin() + start, motion.begin() + start + len)),
+                           sizeIdx);
+    } else {
+      seg = planChunks(len, heldChunkLen(sizeIdx, hold), overlap);
+      for (auto& c : seg) c.hold = hold;
+    }
+    for (auto& c : seg) c.start += start, out.push_back(c);
+    start += len;
+  }
+  return out;
+}
+
+int followHash(const FollowPath& p) {
+  std::string s = std::to_string(p.w) + "x" + std::to_string(p.h);
+  for (size_t f = 0; f < p.x.size(); ++f) s += ";" + std::to_string(p.x[f]) + "," + std::to_string(p.y[f]);
+  return int(fnv(s) & 0x7fffffffULL);
+}
+
 CropStager::CropStager(const RoiBox& box, int fullW, bool useRoi, bool blackOut, MotionAnalyzer* analyzer)
     : box_(box), useRoi_(useRoi), blackOut_(useRoi && blackOut), analyzer_(analyzer),
       rgb_(size_t(box.w) * 3), mask_(size_t(fullW)) {}
@@ -386,6 +432,18 @@ std::string manifestJson(const ManifestSpec& s) {
      << ",\"vram\":" << s.vramJson << ",\"flame_pid\":" << s.flamePid << ",\"title\":" << jsonStr(s.title);
   if (s.reverse) js << ",\"reverse\":true";
   if (s.firstFrame != 1) js << ",\"first_frame\":" << s.firstFrame;
+  if (!s.roiPath.empty()) {
+    js << ",\"roi_path\":[";
+    for (size_t f = 0; f < s.roiPath.size(); ++f)
+      js << (f ? "," : "") << "[" << s.roiPath[f].first << "," << s.roiPath[f].second << "]";
+    js << "]";
+  }
+  if (!s.frameNumbers.empty()) {
+    js << ",\"frame_numbers\":[";
+    for (size_t f = 0; f < s.frameNumbers.size(); ++f) js << (f ? "," : "") << s.frameNumbers[f];
+    js << "]";
+  }
+  if (s.emptyRetryOverlap > 0) js << ",\"empty_retry\":{\"overlap\":" << s.emptyRetryOverlap << "}";
   js << "}";
   return js.str();
 }

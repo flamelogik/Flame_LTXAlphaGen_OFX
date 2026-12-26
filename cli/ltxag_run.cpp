@@ -109,6 +109,10 @@ const char* const kHelp =
     "  --roi alpha|X,Y,W,H|none   ROI: from the input's alpha (default), a box (top-down pixels, grown\n"
     "                             like the alpha's bounds), or the whole frame\n"
     "  --roi-margin N             pixels around the ROI (default 64, at least 32)\n"
+    "  --roi-follow               Follow Subject (with --roi alpha): a crop that moves with the alpha,\n"
+    "                             sized for the largest frame; frames with an empty alpha are not\n"
+    "                             processed (black); Chunk Size auto takes quarter; an empty chunk is\n"
+    "                             retried once at half length (config follow_retry=0: off)\n"
     "  --black-out                Black Out Outside ROI (needs an RGBA input)\n"
     "  --limit                    Multiply Result by ROI: the matte x the input's alpha (needs RGBA)\n"
     "  --seed N                   default 1234\n"
@@ -136,7 +140,7 @@ const char* const kHelp =
     "  --dummy-seconds S  its time per chunk (default 10)\n"
     "  --dummy-simulate none|oom|crash|hang\n"
     "\n"
-    "Progress lines: ltxag plan chunks=<n> frames=<N> roi=<x,y,w,h|none>; ltxag stage <i> <name>;\n"
+    "Progress lines: ltxag plan chunks=<n> frames=<N> roi=<x,y,w,h|follow:WxH|none>; ltxag stage <i> <name>;\n"
     "  ltxag step <i> <k> <n>; ltxag chunk_done <i> <done>/<N>; ltxag progress <0..1> <eta_s|-1>;\n"
     "  ltxag error <kind> <text>\n"
     "Exit codes: 0 done, 1 failed, 2 usage or bad input, 3 refused (memory, size, or where the plugin\n"
@@ -152,6 +156,7 @@ struct Options {
   int roiMargin = 64;
   bool blackOut = false, limit = false;
   bool reverse = false;  // decision 84
+  bool roiFollow = false;  // decision 87
   int seed = 1234;
   std::string modelDir, ltxPython, embeddings, jobPython, ocioConfig;
   int width = 0, height = 0, frames = 0;
@@ -217,6 +222,7 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
     else if (k == "--black-out") ok = flag(o.blackOut);
     else if (k == "--limit") ok = flag(o.limit);
     else if (k == "--reverse") ok = flag(o.reverse);
+    else if (k == "--roi-follow") ok = flag(o.roiFollow);
     else if (k == "--dummy") ok = flag(o.dummy);
     else if (k == "--state-dir") ok = val(o.stateDir);
     else if (k == "--config") ok = val(o.config);
@@ -269,6 +275,7 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
   }
   if (o.help || o.version) return true;
   if (o.roiMargin < 0) return err = "--roi-margin must be >= 0", false;
+  if (o.roiFollow && !o.estimate && o.roi != "alpha") return err = "--roi-follow needs --roi alpha", false;
   if (o.estimate) {
     if (o.width <= 0 || o.height <= 0 || o.frames <= 0)
       return err = "--estimate needs --width, --height and --frames (> 0)", false;
@@ -516,6 +523,7 @@ Planned planMemory(const MemoryProbe& p, const Options& o, const UserConfig& cfg
   r.prec = o.precision.empty() ? d.precision : o.precision == "fp8" ? 1 : 0;
   if (offloadTier(r.requested)) r.prec = 1;  // Balanced / Low Memory run fp8 (plugin precisionIndex)
   r.chunkMode = chunkModeOf(o.chunk);
+  if (o.roiFollow) r.chunkMode = followChunkMode(r.chunkMode);  // decision 87: Auto takes Quarter
   r.hold = holdOf(o.hold);
   r.simV = simSetting("LTXAG_SIM_VRAM_GB", cfg, "sim_vram_gb");
   r.simR = simSetting("LTXAG_SIM_RAM_GB", cfg, "sim_ram_gb");
@@ -593,7 +601,8 @@ struct Record {
   int exitCode = kExitFailed;
   std::string settings = "null", plan = "null", chunks = "null", roi = "null", sha = "null", modelFiles = "[]",
               runtimeCommit = "null", gpu = "null", chunkSeconds = "[]", emptyFrames = "[]", outputs = "null",
-              emptyChunks = "[]";  // decision 86: [[chunk number, first, last plate frame], ...]
+              emptyChunks = "[]",  // decision 86: [[chunk number, first, last plate frame], ...]
+              retriedChunks = "[]", skippedFrames = "[]";  // decision 87: [[n, first, last, found]], plate numbers
   long plateFirst = -1, plateLast = -1;
   double totalSeconds = 0.0;
 };
@@ -605,6 +614,7 @@ void finish(const Options& o, const Record& r) {
      << ",\"settings\":" << r.settings << ",\"plan\":" << r.plan << ",\"chunks\":" << r.chunks
      << ",\"roi\":" << r.roi << ",\"chunk_seconds\":" << r.chunkSeconds << ",\"total_seconds\":"
      << fmt(r.totalSeconds) << ",\"empty_frames\":" << r.emptyFrames << ",\"empty_chunks\":" << r.emptyChunks
+     << ",\"retried_chunks\":" << r.retriedChunks << ",\"skipped_frames\":" << r.skippedFrames
      << ",\"plate_first\":"
      << (r.plateFirst < 0 ? std::string("null") : std::to_string(r.plateFirst)) << ",\"plate_last\":"
      << (r.plateLast < 0 ? std::string("null") : std::to_string(r.plateLast)) << ",\"input_sha256\":" << r.sha
@@ -855,12 +865,14 @@ int runJob(const Options& o) {
   std::vector<uint16_t> halves;
   std::vector<float> px(in.frameValues);
   const bool scanAlpha = o.roi == "alpha" && C == 4;
+  if (o.roiFollow && C != 4) return fail(o, rec, kExitUsage, "usage", "--roi-follow needs an RGBA input (C = 4)");
   for (int f = 0; f < N; ++f) {
     if (gStop) return fail(o, rec, kExitCancelled, "cancelled", "cancelled while reading the input");
     if (!in.read(f, halves)) return fail(o, rec, kExitUsage, "input", "cannot read frame " + std::to_string(f));
     sha.update(halves.data(), halves.size() * 2);
     if (scanAlpha) {
       halfToFloat(halves.data(), px.data(), px.size());
+      if (o.roiFollow) scan.beginFrame();
       for (int y = 0; y < H; ++y) scan.addRow(px.data() + size_t(y) * W * C, C, W, y);
     }
   }
@@ -872,6 +884,20 @@ int runJob(const Options& o) {
     if (ro == RoiOutcome::Empty) return fail(o, rec, kExitUsage, "input", roiEmptyMessage());
     useRoi = ro == RoiOutcome::Box;
     if (!useRoi) LOGI("cli: input alpha opaque in all %d frames: no ROI, whole frame", N);
+  }
+  // Decision 87: Follow Subject, as the plugin's computeRoi (a moving crop; empty-alpha frames not staged).
+  FollowPath path;
+  const bool follow = useRoi && o.roiFollow && followPath(scan.frames, o.roiMargin, W, H, path);
+  if (follow) box = {0, 0, path.w, path.h};
+  const std::vector<int> staged = stagedFrames(N, o.reverse, follow ? &path.empty : nullptr);
+  const int Ns = int(staged.size());
+  if (follow) {
+    std::string sk = "[";
+    for (int f = 0; f < N; ++f)
+      if (path.empty[size_t(f)]) sk += std::string(sk.size() > 1 ? "," : "") + std::to_string(o.first + f);
+    rec.skippedFrames = sk + "]";
+    LOGI("cli: ROI follow subject: crop %dx%d, %d of %d frames with an empty alpha (not processed, black), "
+         "%zu segment(s)", path.w, path.h, path.emptyCount(), N, segmentLengths(staged).size());
   } else if (o.roi != "alpha" && o.roi != "none") {
     RoiBounds b;
     b.include(explicitBox.x, explicitBox.y);
@@ -879,7 +905,15 @@ int runJob(const Options& o) {
     box = expandRoi(b, o.roiMargin, W, H);
     useRoi = true;
   }
-  if (useRoi) {
+  if (follow) {  // decision 87: per frame [x, y] of the crop (null: skipped), and its size
+    std::string pj = "[";
+    for (int f = 0; f < N; ++f)
+      pj += std::string(f ? "," : "") + (path.empty[size_t(f)] ? std::string("null")
+                                                                : "[" + std::to_string(path.x[size_t(f)]) + "," +
+                                                                      std::to_string(path.y[size_t(f)]) + "]");
+    rec.roi = "{\"follow\":true,\"w\":" + std::to_string(box.w) + ",\"h\":" + std::to_string(box.h) +
+              ",\"path\":" + pj + "]}";
+  } else if (useRoi) {
     rec.roi = boxJson(box);
     LOGI("cli: ROI (%s), margin %d -> crop x %d y %d %dx%d of %dx%d, black out %d", o.roi.c_str(), o.roiMargin, box.x,
          box.y, box.w, box.h, W, H, int(o.blackOut));
@@ -892,7 +926,9 @@ int runJob(const Options& o) {
   // Memory tier, chunk plan and preflight: the plugin's code (run_plan.h).
   const MemoryProbe probe = cliProbe(socket, simSetting("LTXAG_SIM_VRAM_GB", cfg, "sim_vram_gb"),
                                      simSetting("LTXAG_SIM_RAM_GB", cfg, "sim_ram_gb"));
-  Planned pl = planMemory(probe, o, cfg, box.w, box.h, N);
+  Planned pl = planMemory(probe, o, cfg, box.w, box.h, Ns);
+  if (follow && pl.hold != 0)  // decision 87: per segment (no chunk spans a skipped frame)
+    pl.plan.chunks = planSegments(segmentLengths(staged), pl.plan.sizeIdx, pl.hold, pl.plan.overlap, {});
   if (kMps && pl.prec == 1)
     return fail(o, rec, kExitUsage, "usage", "fp8 is not available on Apple Silicon (MPS has no fp8 type)");
   auto settingsJson = [&](const Planned& p) {
@@ -904,6 +940,7 @@ int runJob(const Options& o) {
        << ",\"chunk_requested\":" << jsonStr(o.chunk) << ",\"merge\":" << jsonStr(o.merge)
        << ",\"hold\":" << jsonStr(o.hold) << ",\"direction\":" << jsonStr(o.reverse ? "reverse" : "forward")
        << ",\"roi\":" << jsonStr(o.roi) << ",\"roi_margin\":" << o.roiMargin
+       << ",\"roi_follow\":" << (follow ? "true" : "false")
        << ",\"black_out\":" << (o.blackOut ? "true" : "false") << ",\"limit\":" << (o.limit ? "true" : "false")
        << ",\"seed\":" << o.seed << ",\"unload\":true,\"reserve_gb\":" << fmt(p.head)
        << ",\"format\":" << jsonStr(o.format) << ",\"worker\":" << jsonStr(o.dummy ? "dummy" : "ltx") << "}";
@@ -928,31 +965,33 @@ int runJob(const Options& o) {
   };
   {
     FrameWriter writer;
-    if (!writer.open(input, uint32_t(box.w), uint32_t(box.h), uint32_t(N), err)) {
+    if (!writer.open(input, uint32_t(box.w), uint32_t(box.h), uint32_t(Ns), err)) {
       cleanup();
       return fail(o, rec, kExitFailed, "staging", err);
     }
     std::unique_ptr<MotionAnalyzer> analyzer;
     if (pl.hold == 0) analyzer.reset(new MotionAnalyzer(box.w, box.h));
     CropStager stager(box, W, useRoi, o.blackOut, analyzer.get());
-    std::vector<double> motion(N, 0.0);
+    std::vector<double> motion(size_t(Ns), 0.0);
     std::vector<uint16_t> frame(size_t(box.w) * box.h * 3);
     const auto ts = std::chrono::steady_clock::now();
-    for (int s = 0; s < N; ++s) {  // decision 84: staged position s holds frame stagedOffset(s)
+    for (int s = 0; s < Ns; ++s) {  // decisions 84/87: staged position s holds frame staged[s]
       if (gStop) {
         writer.close();
         cleanup();
         return fail(o, rec, kExitCancelled, "cancelled", "cancelled while staging");
       }
-      const int f = stagedOffset(s, N, o.reverse);
+      const int f = staged[size_t(s)];
       if (!in.read(f, halves)) {
         writer.close();
         cleanup();
         return fail(o, rec, kExitUsage, "input", "cannot read frame " + std::to_string(f));
       }
       halfToFloat(halves.data(), px.data(), px.size());
+      if (follow) stager.setOrigin(path.x[size_t(f)], path.y[size_t(f)]);
+      const int y0 = follow ? path.y[size_t(f)] : box.y;
       for (int y = 0; y < box.h; ++y)
-        stager.row(y, px.data() + size_t(box.y + y) * W * C, C, frame.data() + size_t(y) * box.w * 3);
+        stager.row(y, px.data() + size_t(y0 + y) * W * C, C, frame.data() + size_t(y) * box.w * 3);
       if (analyzer) motion[s] = analyzer->endFrame();  // in the order the model sees (75)
       if (!writer.writeFrame(frame.data(), err)) {
         writer.close();
@@ -961,16 +1000,17 @@ int runJob(const Options& o) {
       }
     }
     writer.close();
-    LOGI("cli: staged %d frames %dx%d%s in %.2f s", N, box.w, box.h, o.reverse ? " (reverse, last frame first)" : "",
+    LOGI("cli: staged %d frames %dx%d%s in %.2f s", Ns, box.w, box.h, o.reverse ? " (reverse, last frame first)" : "",
          std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
     if (pl.hold == 0) {
-      pl.plan.chunks = planAutoChunks(autoHolds(motion), pl.plan.sizeIdx);
+      pl.plan.chunks = follow ? planSegments(segmentLengths(staged), pl.plan.sizeIdx, 0, 0, motion)
+                              : planAutoChunks(autoHolds(motion), pl.plan.sizeIdx);
       std::string s;
       for (const auto& c : pl.plan.chunks)
         s += (s.empty() ? "" : " ") + std::to_string(c.start) + "+" + std::to_string(c.len) + "@" +
              std::to_string(c.hold) + "x";
       LOGI("cli: auto hold: %d chunk(s) %s; %d model frames for %d frames", int(pl.plan.chunks.size()), s.c_str(),
-           planModelFrames(pl.plan.chunks), N);
+           planModelFrames(pl.plan.chunks), Ns);
     }
   }
   const std::vector<Chunk>& chunks = pl.plan.chunks;
@@ -988,12 +1028,20 @@ int runJob(const Options& o) {
   for (int f = 0; f < N; ++f) keys[f] = matteKey(uint64_t(f), "ltxag-run|" + jobId);
   ManifestSpec ms;
   ms.jobId = jobId, ms.nodeId = "cli", ms.input = input;
-  ms.width = box.w, ms.height = box.h, ms.fullWidth = W, ms.fullHeight = H, ms.frames = N;
+  ms.width = box.w, ms.height = box.h, ms.fullWidth = W, ms.fullHeight = H, ms.frames = Ns;
   ms.useRoi = useRoi, ms.roi = box;
   ms.flowMerge = o.merge == "flow";
   ms.chunks = chunks, ms.overlap = pl.plan.overlap;
-  for (int s = 0; s < N; ++s) ms.keys.push_back(keys[size_t(stagedOffset(s, N, o.reverse))]);  // staged order (84)
+  for (int s = 0; s < Ns; ++s) ms.keys.push_back(keys[size_t(staged[size_t(s)])]);  // staged order (84, 87)
   ms.reverse = o.reverse, ms.firstFrame = o.first;
+  if (follow) {  // decision 87, as the plugin
+    for (int f : staged) {
+      ms.roiPath.emplace_back(path.x[size_t(f)], path.y[size_t(f)]);
+      ms.frameNumbers.push_back(o.first + f);
+    }
+    ms.roi = {ms.roiPath[0].first, ms.roiPath[0].second, box.w, box.h};
+    if (!cfg.count("follow_retry") || cfg.at("follow_retry") != "0") ms.emptyRetryOverlap = kSizeOverlap[pl.plan.sizeIdx];
+  }
   ms.cacheRoot = cacheRoot;
   ms.worker = res + (o.dummy ? "/worker/dummy_worker.py" : "/worker/ltx_worker.py");
   if (!o.dummy && std::getenv("LTXAG_TEST_WORKER") && *std::getenv("LTXAG_TEST_WORKER"))
@@ -1012,7 +1060,7 @@ int runJob(const Options& o) {
   ms.simVramGB = pl.simV, ms.simRamGB = pl.simR;
   ms.vramJson = preflightJson(pl.pc, pl.tier, pl.offload, false, pl.simV, pl.simR);
   ms.flamePid = getpid();  // the resident server exits when this process is gone
-  ms.title = "LTX Alpha Gen - " + std::to_string(N) + " frames";
+  ms.title = "LTX Alpha Gen - " + std::to_string(Ns) + " frames";
   const std::string manifest = staging + "/ltxag_job_" + jobId + ".json";
   {
     std::ofstream mf(manifest);
@@ -1023,10 +1071,11 @@ int runJob(const Options& o) {
     }
   }
   out("ltxag plan chunks=" + std::to_string(chunks.size()) + " frames=" + std::to_string(N) + " roi=" +
-      (useRoi ? std::to_string(box.x) + "," + std::to_string(box.y) + "," + std::to_string(box.w) + "," +
+      (follow ? "follow:" + std::to_string(box.w) + "x" + std::to_string(box.h)
+       : useRoi ? std::to_string(box.x) + "," + std::to_string(box.y) + "," + std::to_string(box.w) + "," +
                     std::to_string(box.h)
               : std::string("none")));
-  say("processing " + std::to_string(N) + " frames in " + std::to_string(chunks.size()) + " chunk(s), " +
+  say("processing " + std::to_string(Ns) + " frames in " + std::to_string(chunks.size()) + " chunk(s), " +
       pl.precision + ", memory " + kMemoryTierKeys[int(pl.tier)]);
 
   // job.py in the foreground. Its progress and the worker's lines come back as "ltxag ..." lines.
@@ -1091,8 +1140,9 @@ int runJob(const Options& o) {
   std::string jobState = jsonField(status, "state"), jobMessage = jsonField(status, "message");
   if (!jsonList(status, "empty_chunks").empty()) {  // decision 86: job.py's plate numbers (first_frame = --first)
     rec.emptyChunks = jsonList(status, "empty_chunks");
-    say("warning: " + jsonField(status, "warning"));
   }
+  if (!jsonList(status, "retried_chunks").empty()) rec.retriedChunks = jsonList(status, "retried_chunks");  // 87
+  if (!jsonField(status, "warning").empty()) say("warning: " + jsonField(status, "warning"));
   LOGI("cli: job.py ended (status %d): %s %s", jobStatus, jobState.c_str(), jobMessage.c_str());
   rec.totalSeconds = seconds();
 
@@ -1124,7 +1174,8 @@ int runJob(const Options& o) {
   {
     std::ostringstream js;
     js << "{\"cache_root\":" << jsonStr(cacheRoot) << ",\"keys\":[";
-    for (int f = 0; f < N; ++f) js << (f ? "," : "") << jsonStr(keys[f]);
+    for (int f = 0; f < N; ++f)  // decision 87: "" = a skipped frame (empty alpha): black
+      js << (f ? "," : "") << jsonStr(follow && path.empty[size_t(f)] ? std::string() : keys[f]);
     js << "],\"width\":" << W << ",\"height\":" << H << ",\"input\":" << jsonStr(o.in)
        << ",\"limit\":" << (o.limit && useRoi ? "true" : "false") << ",\"first\":" << o.first
        << ",\"out_dir\":" << jsonStr(tmpOut) << ",\"name\":" << jsonStr(o.name) << ",\"format\":" << jsonStr(o.format)

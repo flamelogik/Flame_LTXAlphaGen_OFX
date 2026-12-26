@@ -158,7 +158,7 @@ class CliTest(unittest.TestCase):
         for opt in ("--state-dir", "--in", "--first", "--out", "--name", "--overwrite", "--colour", "--colour-tag",
                     "--precision", "--chunk", "--merge", "--hold", "--roi", "--roi-margin", "--black-out", "--limit",
                     "--seed", "--memory", "--format", "--result", "--estimate", "--config", "--model-dir",
-                    "--ltx-python", "--embeddings"):
+                    "--ltx-python", "--embeddings", "--roi-follow"):
             self.assertIn(opt, text)
         rc, out, _ = self.run_cli("--version")
         self.assertEqual(rc, 0)
@@ -171,7 +171,8 @@ class CliTest(unittest.TestCase):
                      ["--state-dir", "relative/state", "--in", inp, "--out", self.out, "--name", "m"],
                      self.job_args(inp, "--hold", "3"), self.job_args(inp, "--memory", "low", "--precision", "bf16"),
                      self.job_args(inp, "--chunk", "tiny"), ["--estimate", "--width", "100"],
-                     self.job_args(inp, "--black-out"), self.job_args(inp, "--roi", "10,10,1000,10")):
+                     self.job_args(inp, "--black-out"), self.job_args(inp, "--roi", "10,10,1000,10"),
+                     self.job_args(inp, "--roi-follow"), self.job_args(inp, "--roi-follow", "--roi", "none")):
             rc, out, _ = self.run_cli(*args)
             self.assertEqual(rc, 2, args)
             self.assertTrue(any(line.startswith("ltxag error ") for line in out), args)
@@ -337,6 +338,116 @@ class CliTest(unittest.TestCase):
         self.assertEqual(rec["empty_chunks"], [[2, 1018, 1050]])
         self.assertIn("warning: Chunk 2 (frames 1018-1050) came back empty", err)
         self.assertEqual(len(rec["empty_frames"]), 33)
+
+    # -- Follow subject (decision 87) --
+
+    @staticmethod
+    def pan_clip(path: str, n: int = 60, w: int = 1280, h: int = 540, empty_first: int = 5):
+        """A white disc panning left to right over a dark textured background; alpha = the disc grown by 10 px
+        (the ROI), empty on the first `empty_first` frames. Returns (frames, disc centres)."""
+        rng = np.random.default_rng(11)
+        yy, xx = np.mgrid[0:h, 0:w]
+        texture = 0.05 + 0.25 * rng.random((h, w)).astype(np.float32)
+        a = np.zeros((n, h, w, 4), np.float16)
+        centres = []
+        for f in range(n):
+            cx, cy = 60 + (w - 120) * f / (n - 1), h / 2 + 40 * np.sin(f / 7.0)
+            centres.append((cx, cy))
+            r2 = (xx - cx) ** 2 + (yy - cy) ** 2
+            disc = (r2 < 30 ** 2).astype(np.float32)
+            for k in range(3):
+                a[f, ..., k] = texture * (1 - disc) + disc
+            a[f, ..., 3] = (r2 < 40 ** 2) if f >= empty_first else 0
+        with open(path, "wb") as fh:
+            fh.write(struct.pack("<4sIIIII", b"LTXA", 1, w, h, n, 4))
+            a.tofile(fh)
+        return a, centres
+
+    def test_follow_subject(self) -> None:
+        """--roi-follow: a 512 crop moves with the disc; every matte lands where the disc is; the empty-alpha
+        frames are skipped (black); Black Out keeps working with the moving crop."""
+        inp = os.path.join(self.dir, "pan.ltxa")
+        frames, centres = self.pan_clip(inp)
+        rc, out, err = self.run_cli(*self.job_args(inp, "--roi-follow", "--hold", "1"))
+        self.assertEqual(rc, 0, err)
+        rec = json.loads(out[-1])
+        self.assertEqual(rec["state"], "done")
+        self.assertTrue(rec["settings"]["roi_follow"])
+        self.assertEqual(rec["settings"]["chunk"], "quarter")  # Auto takes Quarter in Follow mode
+        self.assertTrue(out[0].startswith("ltxag plan chunks=3 frames=60 roi=follow:512x512"), out[0])
+        roi = rec["roi"]
+        self.assertEqual((roi["follow"], roi["w"], roi["h"]), (True, 512, 512))
+        self.assertEqual(rec["skipped_frames"], list(range(1001, 1006)))
+        self.assertEqual(roi["path"][:5], [None] * 5)
+        self.assertEqual(rec["chunks"], [[0, 33, 1], [11, 33, 1], [22, 33, 1]])  # 55 staged frames
+        xs = [p[0] for p in roi["path"][5:]]
+        self.assertEqual(xs, sorted(xs))  # the crop follows the pan
+        self.assertEqual((xs[0], xs[-1]), (0, 1280 - 512))  # clamped at both edges: the disc drifts there
+        luma = frames[..., :3].astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+        for f in range(60):
+            got = read_matte(os.path.join(self.out, f"m.{1001 + f:04d}.matte"))
+            if f < 5:
+                self.assertEqual(float(got.max()), 0.0, f"skipped frame {f} must be black")
+                continue
+            x, y = roi["path"][f]
+            want = np.zeros_like(got)
+            want[y:y + 512, x:x + 512] = luma[f, y:y + 512, x:x + 512].astype(np.float16)
+            np.testing.assert_allclose(got, want, atol=1e-3, err_msg=f"frame {f}")
+            ys, xs_ = np.nonzero(got > 0.8)  # the disc in the matte, where the disc is in the picture
+            self.assertLess(abs(xs_.mean() - centres[f][0]), 1.0, f"frame {f}")
+            self.assertLess(abs(ys.mean() - centres[f][1]), 1.0, f"frame {f}")
+        log = slurp(os.path.join(self.state, "logs", "ltx-alphagen.log"), "r")
+        self.assertIn("ROI follow subject: crop 512x512, 5 of 60 frames with an empty alpha", log)
+        # Black Out: outside the alpha the staged picture is black, so the matte is the disc (and its 10 px
+        # rim of background) only, still at the disc in every frame.
+        rc, out, err = self.run_cli(*self.job_args(inp, "--roi-follow", "--hold", "1", "--black-out", "--overwrite"))
+        self.assertEqual(rc, 0, err)
+        for f in (5, 30, 59):
+            got = read_matte(os.path.join(self.out, f"m.{1001 + f:04d}.matte"))
+            cx, cy = centres[f]
+            yy, xx = np.mgrid[0:540, 0:1280]
+            self.assertEqual(float(got[(xx - cx) ** 2 + (yy - cy) ** 2 > 41 ** 2].max()), 0.0, f"frame {f}")
+            self.assertGreater(float(got[int(cy), int(cx)]), 0.9)
+
+    def fake_requests(self) -> list[dict]:
+        with open(os.path.join(self.dir, "fake.log")) as f:
+            return [json.loads(line) for line in f]
+
+    def test_follow_empty_chunk_retry(self) -> None:
+        """Decision 87 with the resident server: an empty chunk is retried at half length on the same server
+        (kept for one more request), which then unloads; found / still empty in the record and on stderr."""
+        inp = os.path.join(self.dir, "pan.ltxa")
+        self.pan_clip(inp, n=50, empty_first=0)
+        setup = self.real_setup()
+        args = [a for a in self.job_args(inp, *setup, "--roi-follow", "--hold", "1") if a != "--dummy"]
+        log = os.path.join(self.dir, "fake.log")
+        for over, found in (("30", True), ("10", False)):
+            env = dict(self.env, LTXAG_DUMMY_EMPTY_OVER=over, FAKE_LOG=log)
+            rc, out, err = self.run_cli(*args, "--overwrite", env=env)
+            self.assertEqual(rc, 0, err)
+            rec = json.loads(out[-1])
+            self.assertEqual(rec["chunks"], [[0, 33, 1], [17, 33, 1]])
+            self.assertEqual(rec["retried_chunks"], [[1, 1001, 1033, found], [2, 1018, 1050, found]])
+            self.assertEqual(rec["empty_chunks"], [] if found else [[1, 1001, 1033], [2, 1018, 1050]])
+            self.assertIn("warning: Chunk 1 (frames 1001-1033) came back empty; retried at half length: "
+                          + ("found." if found else "still empty."), err)
+            self.assertEqual(len(rec["empty_frames"]), 0 if found else 50)
+            reqs = self.fake_requests()
+            self.assertEqual(len(reqs), 2)
+            self.assertEqual(reqs[0]["pid"], reqs[1]["pid"])  # the same server: no reload for the retry
+            self.assertEqual((reqs[0]["unload"], reqs[1]["unload"]), (False, True))
+            self.assertEqual(reqs[1]["chunks"], [[0, 25], [8, 25], [17, 25], [25, 25]])
+            self.assertFalse(os.path.exists(os.path.join(self.state, "run", "worker.sock.json")))
+            self.assertEqual(descendants_alive(self.state), [])
+            os.unlink(log)
+        # Nothing empty: the kept server gets one request without chunks that only unloads it.
+        rc, out, err = self.run_cli(*args, "--overwrite", env=dict(self.env, FAKE_LOG=log))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out[-1])["retried_chunks"], [])
+        reqs = self.fake_requests()
+        self.assertEqual([(r["chunks"], r["unload"]) for r in reqs][1:], [([], True)])
+        self.assertEqual(reqs[0]["pid"], reqs[1]["pid"])
+        self.assertEqual(descendants_alive(self.state), [])
 
     def test_formats_and_limit(self) -> None:
         inp = os.path.join(self.dir, "in.ltxa")

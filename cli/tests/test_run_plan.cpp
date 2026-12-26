@@ -88,6 +88,14 @@ static void testManifest() {
       s.firstFrame = 37;
       want.insert(want.size() - 1, ",\"first_frame\":37");
       CHECK(manifestJson(s) == want);
+      // Decision 87: roi_path, frame_numbers and empty_retry only in Follow mode (Fixed keeps the old bytes,
+      // checked above with all three unset).
+      s.roiPath = {{10, 20}, {12, 21}};
+      s.frameNumbers = {37, 39};
+      s.emptyRetryOverlap = 12;
+      want.insert(want.size() - 1, ",\"roi_path\":[[10,20],[12,21]],\"frame_numbers\":[37,39],"
+                                   "\"empty_retry\":{\"overlap\":12}");
+      CHECK(manifestJson(s) == want);
     }
   // Staged position s holds frame stagedOffset(s): a permutation, reversed only with reverse.
   for (int s = 0; s < 7; ++s) {
@@ -95,6 +103,65 @@ static void testManifest() {
     CHECK(stagedOffset(s, 7, true) == 6 - s);
     CHECK(stagedOffset(stagedOffset(s, 7, true), 7, true) == s);
   }
+}
+
+// Decision 87: staged frames without the empty ones, segments, and chunks planned per segment.
+static void testFollowPlan() {
+  std::vector<char> empty(12, 0);
+  CHECK(stagedFrames(12, false, nullptr).size() == 12 && stagedFrames(12, true, nullptr)[0] == 11);
+  for (int s = 0; s < 12; ++s) CHECK(stagedFrames(12, true, &empty)[size_t(s)] == stagedOffset(s, 12, true));
+  empty[0] = empty[5] = empty[6] = 1;
+  const std::vector<int> fw = stagedFrames(12, false, &empty), rv = stagedFrames(12, true, &empty);
+  CHECK((fw == std::vector<int>{1, 2, 3, 4, 7, 8, 9, 10, 11}));
+  CHECK((rv == std::vector<int>{11, 10, 9, 8, 7, 4, 3, 2, 1}));
+  CHECK((segmentLengths(fw) == std::vector<int>{4, 5}) && (segmentLengths(rv) == std::vector<int>{5, 4}));
+  CHECK(segmentLengths({}).empty() && (segmentLengths({3}) == std::vector<int>{1}));
+  // One segment: exactly the plan without segments (fixed hold and Auto hold).
+  for (int n : {20, 33, 100, 300})
+    for (int size = 0; size < kChunkSizes; ++size)
+      for (int hold : {1, 2, 4}) {
+        auto want = planChunks(n, heldChunkLen(size, hold), heldOverlap(size, hold));
+        for (auto& c : want) c.hold = hold;
+        const auto got = planSegments({n}, size, hold, heldOverlap(size, hold), std::vector<double>(size_t(n), 0.0));
+        CHECK(got.size() == want.size());
+        for (size_t i = 0; i < got.size() && i < want.size(); ++i)
+          CHECK(got[i].start == want[i].start && got[i].len == want[i].len && got[i].hold == want[i].hold);
+      }
+  std::vector<double> motion(120, 2.0);
+  for (int f = 50; f < 70; ++f) motion[size_t(f)] = 60.0;
+  const auto autoWant = planAutoChunks(autoHolds(motion), 2);
+  const auto autoGot = planSegments({120}, 2, 0, kSizeOverlap[2], motion);
+  CHECK(autoGot.size() == autoWant.size());
+  for (size_t i = 0; i < autoGot.size() && i < autoWant.size(); ++i)
+    CHECK(autoGot[i].start == autoWant[i].start && autoGot[i].len == autoWant[i].len &&
+          autoGot[i].hold == autoWant[i].hold);
+  // Two segments (40 + 50 staged frames, Quarter): no chunk crosses the gap, every frame is covered, and the
+  // weights stay within a segment (frameContributions: no crossfade between chunks that do not overlap).
+  const auto seg = planSegments({40, 50}, 2, 1, kSizeOverlap[2], std::vector<double>(90, 0.0));
+  for (const auto& c : seg) CHECK(c.end() < 40 || c.start >= 40);
+  for (int f = 0; f < 90; ++f) {
+    const auto contrib = frameContributions(seg, f, kSizeOverlap[2], true);
+    float sum = 0.0f;
+    for (const auto& c : contrib) {
+      sum += c.weight;
+      CHECK(f >= seg[size_t(c.chunk)].start && f <= seg[size_t(c.chunk)].end());
+      CHECK((f < 40) == (seg[size_t(c.chunk)].start < 40));
+    }
+    CHECK(std::fabs(sum - 1.0f) < 1e-5f);
+  }
+  // A big jump at a segment's first frame (the gap) raises no hold: Auto plans the segment as if alone.
+  std::vector<double> jump(60, 1.0);
+  jump[30] = 200.0;
+  const auto aj = planSegments({30, 30}, 2, 0, kSizeOverlap[2], jump);
+  for (const auto& c : aj) CHECK(c.hold == 1);
+  CHECK(followChunkMode(0) == kChunkModeQuarter && kSizeLen[followChunkMode(0) - 1] == 33 && followChunkMode(1) == 1);
+  // followHash: changes with the path, stable for the same path.
+  FollowPath p;
+  p.w = 512, p.h = 512, p.x = {0, 10, -1}, p.y = {5, 5, -1}, p.empty = {0, 0, 1};
+  const int h1 = followHash(p);
+  CHECK(h1 == followHash(p) && h1 >= 0);
+  p.x[1] = 11;
+  CHECK(followHash(p) != h1);
 }
 
 // The staging row loop of plugin.cpp process() before run_plan, for one row.
@@ -114,7 +181,27 @@ static void oldRow(const RoiBox& box, int w, bool useRoi, bool mask, MotionAnaly
   floatToHalf(rgb.data(), out, rgb.size());
 }
 
+static void testStagerOrigin() {  // decision 87: setOrigin = a stager made with the moved box
+  const int W = 96, H = 40, C = 4;
+  std::vector<float> img(size_t(W) * H * C);
+  for (size_t i = 0; i < img.size(); ++i) img[i] = float((i * 40503u) % 777) / 776.0f;
+  CropStager moving(RoiBox{0, 0, 32, 16}, W, true, true, nullptr);
+  for (int ox : {0, 7, 64}) {
+    const RoiBox b{ox, 3 + ox / 8, 32, 16};
+    moving.setOrigin(b.x, b.y);
+    CropStager fixedSt(b, W, true, true, nullptr);
+    for (int y = 0; y < b.h; ++y) {
+      std::vector<uint16_t> o1(size_t(b.w) * 3), o2(size_t(b.w) * 3);
+      const float* row = img.data() + size_t(b.y + y) * W * C;
+      moving.row(y, row, C, o1.data());
+      fixedSt.row(y, row, C, o2.data());
+      CHECK(o1 == o2);
+    }
+  }
+}
+
 static void testStager() {
+  testStagerOrigin();
   const int W = 96, H = 40, C = 4;
   std::vector<float> img(size_t(W) * H * C);
   for (size_t i = 0; i < img.size(); ++i) img[i] = float((i * 2654435761u) % 1000) / 999.0f;
@@ -274,6 +361,7 @@ int main(int argc, char** argv) {
   testRange();
   testStatusLists();
   testStager();
+  testFollowPlan();
   if (argc > 1) testCliPlan(argv[1]);
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);

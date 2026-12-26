@@ -3,7 +3,7 @@ python, numpy only (no OpenCV):
 
   python -I -B cli_export.py <spec.json>
 
-spec: cache_root, keys[] (one per frame, full-size LTXM mattes job.py wrote, ROI already pasted back),
+spec: cache_root, keys[] (one per frame, full-size LTXM mattes job.py wrote, ROI already pasted back; "" = black),
 width, height, input (the caller's LTXA file), limit (Multiply Result by ROI: x the input's alpha, as the
 plugin does at render), first (plate frame number of frame 0), out_dir, name, format png16|exr|matte.
 Writes <out_dir>/<name>.<frame:04d>.<png|exr|matte>; the last stdout line is
@@ -88,7 +88,8 @@ def main() -> int:
     w, h, first, fmt = s["width"], s["height"], int(s["first"]), s["format"]
     empty = []
     for i, key in enumerate(s["keys"]):
-        matte = read_matte(s["cache_root"], key, w, h)
+        # "" = a frame Follow Subject skipped (empty alpha, decision 87): black, as in the plugin
+        matte = read_matte(s["cache_root"], key, w, h) if key else np.zeros((h, w), np.float32)
         if s.get("limit"):
             alpha = transport.read_frames_range(s["input"], i, 1)[0]
             if alpha.shape[2] == 4:

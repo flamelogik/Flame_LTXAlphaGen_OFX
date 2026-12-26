@@ -208,7 +208,11 @@ class Tracker:
 
 def frame_number(m: dict):
     """Staged frame -> the frame number the user sees: the manifest's first_frame (decision 85; absent = 1)
-    counted up, or down from the run's last frame with reverse (decision 84: staged frame 0 is the last)."""
+    counted up, or down from the run's last frame with reverse (decision 84: staged frame 0 is the last).
+    Follow subject (87) skips frames: its frame_numbers list says it per staged frame."""
+    if m.get("frame_numbers"):
+        numbers = [int(v) for v in m["frame_numbers"]]
+        return lambda f: numbers[f]
     first, n, rev = int(m.get("first_frame", 1)), int(m["frames"]), bool(m.get("reverse", False))
     return (lambda f: first + n - 1 - f) if rev else (lambda f: first + f)
 
@@ -222,6 +226,53 @@ def empty_warning(empty: list, reverse: bool) -> str:
     what = ", ".join(f"{i} (frames {lo}-{hi})" for i, lo, hi in empty)
     return (f"{'Chunk' if len(empty) == 1 else 'Chunks'} {what} came back empty: try a shorter Chunk Size, "
             f"a tighter ROI, or {'Reverse off' if reverse else 'Reverse'}.")
+
+
+def split_chunk(start: int, length: int, hold: int, overlap: int):
+    """Decision 87: an empty chunk again as two half-length chunks, or None if it is too short to split. The
+    halves overlap by at least the chunk's overlap (the Chunk Size's base overlap / hold, at least 2: as the
+    plugin's heldOverlap) and keep model lengths of the form 8n+1 (1 + hold * (len - 1))."""
+    step = max(1, 8 // max(1, hold))
+    half = -(-(length + max(2, overlap // max(1, hold))) // 2)
+    half = 1 + -(-(half - 1) // step) * step
+    if half >= length:
+        return None
+    return [[start, half], [start + length - half, half]]
+
+
+def join_halves(a: np.ndarray, b: np.ndarray, length: int, overlap: int, hold: int, smooth: bool) -> np.ndarray:
+    """The two halves of split_chunk back as one chunk of `length` frames: a crossfade at the middle of their
+    overlap, over min(overlap / hold, overlap frames) frames, as the plugin's frameContributions does."""
+    half = a.shape[0]
+    b_start, a_end = length - half, half - 1
+    ov = a_end - b_start + 1
+    band = max(1, min(max(2, overlap // max(1, hold)), ov))
+    lo = 0.5 * (b_start + a_end) - 0.5 * band
+    out = np.empty((length,) + a.shape[1:], np.float32)
+    for f in range(length):
+        w = min(1.0, max(0.0, (f - lo) / band))
+        if smooth:
+            w = w * w * (3.0 - 2.0 * w)
+        if f < b_start or w <= 0.0:
+            out[f] = a[f]
+        elif f > a_end or w >= 1.0:
+            out[f] = b[f - b_start]
+        else:
+            out[f] = (1.0 - w) * a[f].astype(np.float32) + w * b[f - b_start].astype(np.float32)
+    return out
+
+
+def retry_warning(retried: list, empty: list, reverse: bool) -> str:
+    """Decision 87: the footer text after empty-chunk retries ([chunk number, first, last, found] each), plus
+    86's tip for chunks that stayed empty without a retry (too short to split). ASCII only."""
+    parts = [f"Chunk {i} (frames {lo}-{hi}) came back empty; retried at half length: "
+             f"{'found' if found else 'still empty'}." for i, lo, hi, found in retried]
+    others = [e for e in empty if e[0] not in {r[0] for r in retried}]
+    if others:
+        parts.append(empty_warning(others, reverse))
+    elif any(not r[3] for r in retried):
+        parts.append(f"Try a tighter ROI, or {'Reverse off' if reverse else 'Reverse'}.")
+    return " ".join(parts)
 
 
 def record_vram(m: dict, line: str, state: str) -> None:
@@ -366,6 +417,33 @@ def pid_alive(pid: int) -> bool:
 
 EXIT_WAIT_S = float(os.environ.get("LTXAG_EXIT_WAIT", "120"))  # a replaced server's teardown (tests shorten it)
 STALE_EXITING_S = 600.0  # an "exiting" worker record older than this is left over from a killed worker
+
+
+def dummy_cmd(m: dict, chunks: list, out_prefix: str) -> list[str]:
+    return [sys.executable, "-I", "-B", m["worker"], "--in", m["input"],
+            "--chunks", ",".join(f"{s}:{n}" for s, n in chunks), "--out-prefix", out_prefix,
+            "--seconds", str(m["seconds"]), "--simulate", m["simulate"], "--precision", m["precision"],
+            "--offload", m.get("offload", "off")]
+
+
+def release_server(m: dict, request: dict, channel, progress, tracker) -> None:
+    """Decision 87: the job kept the resident worker for a retry it did not need (no empty chunk, or a failed
+    job): one request without chunks that only unloads it, as the job's own Unload would have. Only if the
+    server is still there and ready (never starts one)."""
+    info = channel._info()
+    if info.get("pid") != channel.server_pid or info.get("state") != "ready" or not channel._server_alive():
+        log.info("no retry needed; the resident worker is gone already")
+        return
+    try:
+        rel = ResidentChannel(m, dict(request, chunks=[], holds=[], unload=True), progress, tracker)
+        if channel.proc is not None and channel.server_pid == rel.server_pid:
+            rel.proc = channel.proc
+        deadline = time.time() + 60
+        while time.time() < deadline and rel.lines.get(timeout=deadline - time.time()) is not EOF_LINE:
+            pass
+        log.info(f"no retry needed: resident worker pid {rel.server_pid} asked to unload")
+    except Exception as exc:  # noqa: BLE001 - it still exits by its idle timeout
+        log.warn(f"could not unload the resident worker after the job: {exc}")
 
 
 class ResidentChannel:
@@ -573,6 +651,10 @@ def main() -> int:
         signal.signal(signal.SIGINT, on_signal)
     holds = m.get("holds") or [1] * len(chunks)
     number = frame_number(m)
+    retry = m.get("empty_retry")  # decision 87: {"overlap": base overlap}; absent = no retry (Fixed ROI)
+    # A resident worker would exit after an Unload job before a retry could use it: keep it for one more
+    # request (the retry, or an empty one that only unloads).
+    hold_server = bool(retry) and bool(m.get("worker_python")) and bool(m.get("unload", True))
     tracker = Tracker(chunks, len(keys), holds, number)
     ticking = threading.Event()
 
@@ -592,17 +674,13 @@ def main() -> int:
             request = {"job_id": job_id, "node_id": m.get("node_id", "-"), "in": m["input"],
                        "chunks": chunks, "out_prefix": out_prefix, "colour": m.get("colour", "Bypass"),
                        "colour_tag": m.get("colour_tag", ""), "ocio_config": m.get("ocio_config", ""), "precision": m["precision"],
-                       "model_dir": m["model_dir"], "unload": bool(m.get("unload", True)),
+                       "model_dir": m["model_dir"], "unload": bool(m.get("unload", True)) and not hold_server,
                        "seed": int(m.get("seed", 1234)), "holds": holds,
                        "offload": m.get("offload", "off"), "sim_vram_gb": float(m.get("sim_vram_gb", 0.0) or 0.0),
                        "rebuild_transformer": rebuild_transformer(m)}
             channel = ResidentChannel(m, request, progress, tracker)
         else:
-            channel = SubprocessChannel(
-                [sys.executable, "-I", "-B", m["worker"], "--in", m["input"],
-                 "--chunks", ",".join(f"{s}:{n}" for s, n in chunks), "--out-prefix", out_prefix,
-                 "--seconds", str(m["seconds"]), "--simulate", m["simulate"], "--precision", m["precision"],
-                 "--offload", m.get("offload", "off")])
+            channel = SubprocessChannel(dummy_cmd(m, chunks, out_prefix))
     except KeyboardInterrupt:
         state, message = "cancelled", "cancelled by user"
     except Exception as exc:  # noqa: BLE001 - becomes the job's failure message
@@ -613,9 +691,17 @@ def main() -> int:
     results: dict[int, np.ndarray] = {}
     finished: set[int] = set()
     empty: list[list[int]] = []  # decision 86: [chunk number, first, last frame number] of empty chunks
+    held: dict[int, np.ndarray] = {}  # decision 87: empty chunks waiting for their retry (frames not written)
+    retried: list[list] = []  # [chunk number, first, last frame number, found]
 
     def warning_fields() -> dict:
-        return {"empty_chunks": empty, "warning": empty_warning(empty, bool(m.get("reverse")))} if empty else {}
+        fields = {"empty_chunks": empty} if empty else {}
+        if retried:
+            fields["retried_chunks"] = retried
+            fields["warning"] = retry_warning(retried, empty, bool(m.get("reverse")))
+        elif empty:
+            fields["warning"] = empty_warning(empty, bool(m.get("reverse")))
+        return fields
 
     def finalize(f: int) -> None:
         parts = contrib[f]
@@ -628,57 +714,80 @@ def main() -> int:
         else:
             matte = sum(w * results[c][f - chunks[c][0]].astype(np.float32) for c, w in parts)
         if roi:
+            x, y = m["roi_path"][f] if m.get("roi_path") else roi[:2]  # decision 87: this frame's own crop
             full = np.zeros((m["full_height"], m["full_width"]), np.float32)
-            full[roi[1]:roi[1] + roi[3], roi[0]:roi[0] + roi[2]] = matte
+            full[y:y + roi[3], x:x + roi[2]] = matte
             matte = full
         cache.write_matte(root, keys[f], matte)
         cache.clear_pending(root, [keys[f]])
         finished.add(f)
 
-    while channel is not None:
-        if progress.cancelled():
-            log.info("cancel pressed in the progress window: killing worker" if not progress.stop.is_set()
-                     else "cancel requested by signal: killing worker")
-            channel.kill()
-            state, message = "cancelled", "cancelled by user"
-            break
-        try:
-            line = channel.lines.get(timeout=0.2)
-        except queue.Empty:
-            continue
-        if line is EOF_LINE:
-            break
-        known = line.split(" ", 1)[0] in ("progress", "info", "chunk_done", "done", "error", "stage", "step", "vram")
-        if line.startswith(("progress ", "stage ", "step ")):
-            log.debug(f"worker: {line}")
-        elif line.startswith("error "):
-            log.error(f"worker: {line}")
-        elif known:
-            log.info(f"worker: {line}")
+    vram = [""]
+
+    def drive(chan, plan: list, on_result, prefix: str = out_prefix) -> tuple[str, str]:
+        """Streams one worker request (plan = its chunks, results in <prefix>_<i>.bin) to its end."""
+        state, message = "failed", "worker exited without a result"
+        while chan is not None:
+            if progress.cancelled():
+                log.info("cancel pressed in the progress window: killing worker" if not progress.stop.is_set()
+                         else "cancel requested by signal: killing worker")
+                chan.kill()
+                return "cancelled", "cancelled by user"
+            try:
+                line = chan.lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is EOF_LINE:
+                break
+            known = line.split(" ", 1)[0] in ("progress", "info", "chunk_done", "done", "error", "stage", "step",
+                                              "vram")
+            if line.startswith(("progress ", "stage ", "step ")):
+                log.debug(f"worker: {line}")
+            elif line.startswith("error "):
+                log.error(f"worker: {line}")
+            elif known:
+                log.info(f"worker: {line}")
+            else:
+                log.warn(f"worker output: {line}")  # stderr, e.g. a Python traceback
+            if line.startswith("progress "):
+                tracker.note((line.split(" ", 2) + [""])[2])
+            elif line.startswith("stage "):
+                _, i, name = line.split(" ", 2)
+                tracker.on_stage(int(i), name)
+                emit("stage", i, name)
+            elif line.startswith("step "):
+                tracker.on_step(*(int(v) for v in line.split()[1:4]))
+                emit(line)
+            elif line.startswith("vram "):
+                if not vram[0]:  # the main pass's (a retry's chunks are smaller)
+                    vram[0] = line
+                emit(line)
+            elif line.startswith("chunk_done "):
+                i = int(line.split()[1])
+                tracker.on_chunk_done(i)
+                n = plan[i][1]
+                res = np.fromfile(f"{prefix}_{i}.bin", dtype="<f2",
+                                  offset=transport.HEADER.size).reshape(n, m["height"], m["width"])
+                os.unlink(f"{prefix}_{i}.bin")
+                on_result(i, res)
+            elif line == "done":
+                state, message = "done", ""
+            elif line.startswith("error "):
+                state, message = "failed", line[6:]
+        return state, message
+
+    def on_chunk(i: int, res: np.ndarray) -> None:
+        nonlocal t_chunk
+        s, n = chunks[i]
+        peak = float(res.max()) if res.size else 0.0
+        lo, hi = sorted((number(s), number(s + n - 1)))
+        if peak < EMPTY_MAX and retry and split_chunk(s, n, holds[i], int(retry["overlap"])):
+            held[i] = res  # decision 87: its frames wait for the retry at half length
+            log.warn(f"chunk {i + 1}/{len(chunks)} (frames {lo}-{hi}) came back empty: matte max {peak:.4f} "
+                     f"< {EMPTY_MAX}; retrying it at half length after the last chunk")
         else:
-            log.warn(f"worker output: {line}")  # stderr, e.g. a Python traceback
-        if line.startswith("progress "):
-            tracker.note((line.split(" ", 2) + [""])[2])
-        elif line.startswith("stage "):
-            _, i, name = line.split(" ", 2)
-            tracker.on_stage(int(i), name)
-            emit("stage", i, name)
-        elif line.startswith("step "):
-            tracker.on_step(*(int(v) for v in line.split()[1:4]))
-            emit(line)
-        elif line.startswith("vram "):
-            vram_line = line
-            emit(line)
-        elif line.startswith("chunk_done "):
-            i = int(line.split()[1])
-            tracker.on_chunk_done(i)
-            s, n = chunks[i]
-            results[i] = np.fromfile(f"{out_prefix}_{i}.bin", dtype="<f2",
-                                     offset=transport.HEADER.size).reshape(n, m["height"], m["width"])
-            os.unlink(f"{out_prefix}_{i}.bin")
-            peak = float(results[i].max()) if results[i].size else 0.0
+            results[i] = res
             if peak < EMPTY_MAX:  # decision 86: e.g. a small or absent subject over a long chunk
-                lo, hi = sorted((number(s), number(s + n - 1)))
                 empty.append([i + 1, lo, hi])
                 log.warn(f"chunk {i + 1}/{len(chunks)} (frames {lo}-{hi}) came back empty: matte max {peak:.4f} "
                          f"< {EMPTY_MAX}")
@@ -688,16 +797,79 @@ def main() -> int:
                 js, jn = chunks[j]
                 if all(f in finished for f in range(js, js + jn)):
                     del results[j]
-            emit("chunk_done", i, f"{len(finished)}/{len(keys)}")
-            log.info(f"chunk {i + 1}/{len(chunks)} done in {time.time() - t_chunk:.1f} s; "
-                     f"{len(finished)}/{len(keys)} frames cached")
-            t_chunk = time.time()
-            cache.write_status(root, job_id, "running", "", chunks_done=i + 1, chunks=len(chunks),
-                               frames_done=len(finished), frames=len(keys), **warning_fields())
-        elif line == "done":
-            state, message = "done", ""
-        elif line.startswith("error "):
-            state, message = "failed", line[6:]
+        emit("chunk_done", i, f"{len(finished)}/{len(keys)}")
+        log.info(f"chunk {i + 1}/{len(chunks)} done in {time.time() - t_chunk:.1f} s; "
+                 f"{len(finished)}/{len(keys)} frames cached")
+        t_chunk = time.time()
+        cache.write_status(root, job_id, "running", "", chunks_done=i + 1, chunks=len(chunks),
+                           frames_done=len(finished), frames=len(keys), **warning_fields())
+
+    retry_prefix = out_prefix + "r"
+
+    def retry_pass() -> tuple[str, str]:
+        """Decision 87: every held (empty) chunk once more as two half-length chunks, in one request to the
+        same worker; a chunk takes the joined halves if they are not empty, else keeps its empty result."""
+        nonlocal tracker, channel
+        ov = int(retry["overlap"])
+        plan, plan_holds, owner = [], [], []
+        for i in sorted(held):
+            for half in split_chunk(*chunks[i], holds[i], ov):
+                plan.append(half)
+                plan_holds.append(holds[i])
+                owner.append(i)
+        names = ", ".join(str(i + 1) for i in sorted(held))
+        log.info(f"retry: chunk(s) {names} at half length: {plan} holds {plan_holds}")
+        tracker = Tracker(plan, len(keys), plan_holds, number)
+        tracker.note(f"Retrying chunk {names} at half length")
+        halves: dict[int, np.ndarray] = {}
+        state, message = "failed", "retry not started"
+        try:
+            if m.get("worker_python"):
+                req = dict(request, chunks=plan, holds=plan_holds, out_prefix=retry_prefix,
+                           unload=bool(m.get("unload", True)))
+                first = channel
+                channel = ResidentChannel(m, req, progress, tracker)
+                if first is not None and first.proc is not None and first.server_pid == channel.server_pid:
+                    channel.proc = first.proc  # our child: poll() reaps it
+            else:
+                channel = SubprocessChannel(dummy_cmd(m, plan, retry_prefix))
+            state, message = drive(channel, plan, lambda r, res: halves.__setitem__(r, res), retry_prefix)
+        except KeyboardInterrupt:
+            state, message = "cancelled", "cancelled by user"
+        except Exception as exc:  # noqa: BLE001 - the retry is best effort: the job keeps its first result
+            log.error(f"retry: could not run: {exc}")
+            message = str(exc)
+        if state == "cancelled":
+            return state, message
+        if state != "done":
+            log.error(f"retry failed ({message}): the empty results stay")
+        for i in sorted(held):
+            s0, n0 = chunks[i]
+            lo, hi = sorted((number(s0), number(s0 + n0 - 1)))
+            parts = [r for r, o in enumerate(owner) if o == i]
+            joined = None
+            if state == "done" and all(r in halves for r in parts):
+                joined = join_halves(halves[parts[0]], halves[parts[1]], n0, ov, holds[i], merge == "smooth")
+            found = joined is not None and float(joined.max()) >= EMPTY_MAX
+            results[i] = joined if found else held[i]
+            retried.append([i + 1, lo, hi, found])
+            if not found:
+                empty.append([i + 1, lo, hi])
+            (log.info if found else log.warn)(f"chunk {i + 1}/{len(chunks)} (frames {lo}-{hi}) came back empty; "
+                                              f"retried at half length: {'found' if found else 'still empty'}"
+                                              + (f" (matte max {float(joined.max()):.4f})" if joined is not None else ""))
+        return "done", ""
+
+    if channel is not None:
+        state, message = drive(channel, chunks, on_chunk)
+    if held and state == "done":
+        state, message = retry_pass()
+        if state == "done":
+            for f in range(len(keys)):
+                finalize(f)
+    elif hold_server and channel is not None and state != "cancelled":
+        release_server(m, request, channel, progress, tracker)
+    vram_line = vram[0]
 
     if state == "done" and len(finished) != len(keys):
         state, message = "failed", f"only {len(finished)} of {len(keys)} frames were produced"
@@ -712,7 +884,8 @@ def main() -> int:
     cache.clear_pending(root, keys)
     cache.write_status(root, job_id, state, message, chunks_done=len(chunks) if state == "done" else -1,
                        chunks=len(chunks), frames_done=len(finished), frames=len(keys), **warning_fields())
-    for p in [m["input"], manifest_path, pid_file] + [f"{out_prefix}_{i}.bin" for i in range(len(chunks))]:
+    for p in [m["input"], manifest_path, pid_file] + [f"{out_prefix}_{i}.bin" for i in range(len(chunks))] + \
+            [f"{out_prefix}r_{i}.bin" for i in range(2 * len(chunks))]:
         try:
             os.unlink(p)
         except FileNotFoundError:

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "chunk_plan.h"
@@ -109,6 +110,23 @@ enum class RoiOutcome { None, Empty, Box };
 RoiOutcome roiFromScan(const RoiScan& scan, int margin, int W, int H, RoiBox& box);
 std::string roiEmptyMessage();
 
+// Decision 87 (Follow subject). The staged frames: the run's frame offsets in the order the model sees them
+// (Reverse, 84), without the frames whose alpha is empty (`empty` per run frame; nullptr = none skipped).
+std::vector<int> stagedFrames(int n, bool reverse, const std::vector<char>* empty);
+// Lengths of the runs of staged frames that are neighbours in the clip (a skipped frame splits them).
+std::vector<int> segmentLengths(const std::vector<int>& staged);
+// The chunks of every segment planned on its own and laid end to end in the staged order: a fixed Frame
+// Hold as planRun does (planChunks of heldChunkLen, `overlap`), Auto hold (hold 0) from `motion` (per staged
+// frame) as process() does after staging. One segment: exactly the plan without segments.
+std::vector<Chunk> planSegments(const std::vector<int>& segLens, int sizeIdx, int hold, int overlap,
+                                const std::vector<double>& motion);
+// Chunk Size in Follow mode: Auto takes Quarter (33): the smallest, so it is also the one that fits if any
+// does (#11: long chunks came back empty, 33-frame chunks found the subject).
+constexpr int kChunkModeQuarter = 3;
+inline int followChunkMode(int mode) { return mode == 0 ? kChunkModeQuarter : mode; }
+// The cache key part of a follow path (size, every origin and empty frame), 31 bits.
+int followHash(const FollowPath& p);
+
 // One staged row of the crop, as the model sees it: RGB of the crop from the full-width source row, the
 // motion (75) on the picture before Black Out inside the ROI matte, then Black Out Outside ROI (the source
 // times its alpha, 63), to halves.
@@ -117,6 +135,8 @@ class CropStager {
   CropStager(const RoiBox& box, int fullW, bool useRoi, bool blackOut, MotionAnalyzer* analyzer);
   // srcRow: the full-width source row of crop row y (comps 3 or 4 floats); out: box.w * 3 halves.
   void row(int y, const float* srcRow, int comps, uint16_t* out);
+  // Follow subject (87): this frame's crop origin (the size stays).
+  void setOrigin(int x, int y) { box_.x = x, box_.y = y; }
 
  private:
   RoiBox box_;
@@ -182,6 +202,13 @@ struct ManifestSpec {
   // default (forward, 1), so the manifest of every earlier setting stays byte-identical.
   bool reverse = false;
   int firstFrame = 1;
+  // Decision 87 (Follow subject), written only when set: per staged frame its crop origin (roi_path; `roi`
+  // then holds the first one) and the number the user sees (frame_numbers: skipped frames break first_frame's
+  // count); emptyRetryOverlap > 0: job.py retries an empty chunk once at half length (empty_retry, with the
+  // Chunk Size's base overlap: job.py divides it by the chunk's hold, as heldOverlap does).
+  std::vector<std::pair<int, int>> roiPath;
+  std::vector<int> frameNumbers;
+  int emptyRetryOverlap = 0;
 };
 std::string manifestJson(const ManifestSpec& s);
 

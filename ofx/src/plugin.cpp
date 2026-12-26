@@ -144,6 +144,7 @@ constexpr const char* kPRoiMargin = "roiMargin";
 constexpr const char* kPRoiMask = "roiMaskOutside";
 constexpr const char* kPRoiLimit = "roiLimit";
 constexpr const char* kPRoiInfo = "roiInfo";
+constexpr const char* kPRoiFollow = "roiFollow";  // decision 87: Follow Subject (a boolean: no row for a choice)
 // [Cache] — per user, except Purge Cache (this node).
 constexpr const char* kPCacheDir = "cacheDir";
 constexpr const char* kPCacheInfo = "cacheInfo";
@@ -315,14 +316,16 @@ struct RoiState {
   bool active = false;   // the source alpha was a matte: the model saw `box` only
   RoiBox box{0, 0, 0, 0};
   bool mask = false;     // Black Out Outside ROI was on
+  bool follow = false;   // decision 87: a moving crop of box.w x box.h (box.x, box.y unused: 0)
+  int path = 0;          // its followHash (run_plan.h), stored in place of box.x ("2,<path>,0,w,h,k;...")
   std::string settings;  // roiSettings() at that time; a mismatch means "reprocess"
   std::string run;       // decision 80: the run whose matte index render uses ("" = none)
 };
 
 std::string formatRoiState(const RoiState& r) {
   char b[160];
-  std::snprintf(b, sizeof b, "%d,%d,%d,%d,%d,%d;%s", int(r.active), r.box.x, r.box.y, r.box.w,
-                r.box.h, int(r.mask), r.settings.c_str());
+  std::snprintf(b, sizeof b, "%d,%d,%d,%d,%d,%d;%s", r.follow ? 2 : int(r.active), r.follow ? r.path : r.box.x,
+                r.follow ? 0 : r.box.y, r.box.w, r.box.h, int(r.mask), r.settings.c_str());
   return r.run.empty() ? std::string(b) : b + (";" + r.run);
 }
 
@@ -335,6 +338,7 @@ RoiState parseRoiState(const std::string& v) {
                   &k, set, run) >= 7) {
     r.valid = true;
     r.active = a != 0;
+    if (a == 2) r.follow = true, r.path = r.box.x, r.box.x = r.box.y = 0;  // decision 87
     r.mask = k != 0;
     r.settings = set;
     r.run = run;
@@ -354,6 +358,20 @@ bool alphaVaries(const OFX::Image& img) {
       if (p[size_t(x) * 4 + 3] < 0.99f) return true;
   }
   return false;
+}
+
+// Decision 87: true if the image has an alpha and nothing in it above the ROI threshold (Follow Subject
+// skips such frames; they render black).
+bool alphaEmpty(const OFX::Image& img) {
+  if (img.getPixelComponents() != OFX::ePixelComponentRGBA || img.getPixelDepth() != OFX::eBitDepthFloat)
+    return false;
+  const OfxRectI b = img.getBounds();
+  for (int y = b.y1; y < b.y2; ++y) {
+    const auto* p = static_cast<const float*>(img.getPixelAddress(b.x1, y));
+    for (int x = 0; x < b.x2 - b.x1; ++x)
+      if (p[size_t(x) * 4 + 3] > kRoiThreshold) return false;
+  }
+  return true;
 }
 
 int componentsOf(const OFX::Image& img) {
@@ -384,6 +402,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     roiLimit_ = fetchBooleanParam(kPRoiLimit);
     roiState_ = fetchStringParam(kPRoiState);
     roiInfo_ = fetchStringParam(kPRoiInfo);
+    roiFollow_ = fetchBooleanParam(kPRoiFollow);
     colourMode_ = fetchChoiceParam(kPColourMode);
     legacyColour_ = fetchChoiceParam(kPColour);
     status_ = fetchStringParam(kPStatus);
@@ -636,9 +655,20 @@ class AlphaGenEffect : public OFX::ImageEffect {
         const bool outside = frameRange(fr, rangeErr) && fr.set && (rel < fr.first || rel >= fr.first + fr.n);
         std::vector<uint16_t> half;
         double diff = -1.0;
+        // Decision 87: a frame Follow Subject skipped (empty alpha at Process: the index says so; without an
+        // index, the frame's alpha now) is black too.
+        bool emptyAlpha = key == emptyAlphaKey();
+        if (!outside && !emptyAlpha && !idx) {
+          const RoiState st = currentRoiState();
+          emptyAlpha = st.valid && st.follow && alphaEmpty(*src);
+        }
         if (outside) {
           matte.assign(size_t(w) * h, 0.0f);
           message = "Outside Range In / Out: black matte.";
+          note = true;
+        } else if (emptyAlpha) {
+          matte.assign(size_t(w) * h, 0.0f);
+          message = "Empty alpha on this frame (Follow Subject): black matte.";
           note = true;
         } else if (!key.empty() && readMatte(cacheRoot(), key, w, h, half)) {
           runWarningApplies = idx != nullptr;
@@ -687,7 +717,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
           }
         }
         LOGD("render t=%g key=%s %s%s source difference %.4f", args.time, key.c_str(),
-             outside ? "outside the range" : matte.empty() ? caption.c_str() : "cache hit", idx ? " (run index)" : "",
+             outside ? "outside the range" : emptyAlpha ? "empty alpha (follow)" : matte.empty() ? caption.c_str() : "cache hit", idx ? " (run index)" : "",
              diff);
       }
     }
@@ -805,14 +835,17 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
   // Scans the source's alpha over the whole clip (main thread, like the staging fetch). If the
   // alpha is opaque in every frame there is no ROI and the model sees the whole frame; else the
-  // crop box is the union of the matte, grown by the margin (roi.h).
-  bool computeRoi(int first, int n, int W, int H, RoiState& out, std::string& err) {
+  // crop box is the union of the matte, grown by the margin (roi.h). Follow Subject (87): a crop of one size
+  // that moves with the alpha (`path`, per frame of the run; empty frames are not staged).
+  bool computeRoi(int first, int n, int W, int H, RoiState& out, FollowPath& path, std::string& err) {
     int margin = 64;
     roiMargin_->getValue(margin);
     roiMask_->getValue(out.mask);
     out.settings = roiSettings();
     out.valid = true;
     out.box = {0, 0, W, H};
+    const bool follow = roiFollow();
+    path = FollowPath();
     RoiScan scan;
     const auto t0 = std::chrono::steady_clock::now();
     for (int f = 0; f < n; ++f) {
@@ -837,6 +870,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return false;
       }
       const int comps = componentsOf(*img);
+      if (follow) scan.beginFrame();
       for (int row = 0; row < H; ++row)
         scan.addRow(static_cast<const float*>(img->getPixelAddress(b.x1, b.y2 - 1 - row)), comps, W, row);
     }
@@ -850,6 +884,25 @@ class AlphaGenEffect : public OFX::ImageEffect {
       return false;
     }
     out.active = true;
+    if (follow && followPath(scan.frames, margin, W, H, path)) {
+      out.follow = true;
+      out.box = {0, 0, path.w, path.h};
+      out.path = followHash(path);
+      int x0 = W, x1 = -1;
+      for (int f = 0; f < n; ++f)
+        if (!path.empty[size_t(f)]) x0 = std::min(x0, path.x[size_t(f)]), x1 = std::max(x1, path.x[size_t(f)]);
+      LOGI("process: ROI follow subject: crop %dx%d of %dx%d moving x %d-%d (union x %d-%d y %d-%d), margin %d, "
+           "%d of %d frames with an empty alpha (not processed, black), black out outside %d, path %d",
+           path.w, path.h, W, H, x0, x1, scan.alpha.x0, scan.alpha.x1, scan.alpha.y0, scan.alpha.y1, margin,
+           path.emptyCount(), n, int(out.mask), out.path);
+      std::string per;
+      for (int f = 0; f < n; ++f)
+        per += (f ? " " : "") + (path.empty[size_t(f)] ? std::string("-")
+                                                       : std::to_string(path.x[size_t(f)]) + "," +
+                                                             std::to_string(path.y[size_t(f)]));
+      LOGD("process: ROI follow path per frame: %s", per.c_str());
+      return true;
+    }
     LOGI("process: ROI from source alpha: bounds x %d-%d y %d-%d (union of %d frames), margin %d -> crop "
          "x %d y %d %dx%d of %dx%d, black out outside %d",
          scan.alpha.x0, scan.alpha.x1, scan.alpha.y0, scan.alpha.y1, n, margin, out.box.x,
@@ -933,7 +986,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const bool closed = gateClosed();
     for (const char* p : {kPColourMode, kPProcess, kPShowMarker, kPPurgeNode, kPPrecision, kPUnload,
                           kPHeadroom, kPSaveDefault, kPChunkSize, kPMerge,
-                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPMemory, kPReverse, kPRangeIn, kPRangeOut}) {
+                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPRoiFollow, kPMemory, kPReverse, kPRangeIn, kPRangeOut}) {
       // Decision 82: Balanced / Low Memory fix the precision at fp8; the tiers are CUDA only.
       const bool on = !closed && !(!std::strcmp(p, kPPrecision) && offloadTier(memoryTier())) &&
                       !(!std::strcmp(p, kPMemory) && kMps);
@@ -1026,6 +1079,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return v;
   }
 
+  bool roiFollow() {
+    bool v = false;
+    roiFollow_->getValue(v);
+    return v;
+  }
+
   // Decision 63: the ROI box and Black Out Outside ROI change the matte, so they are part of the
   // key (two nodes on one source with different ROIs must not share mattes). Without an ROI (an
   // opaque alpha) the key is the old one, so earlier caches stay valid. Chunk Size and Merge are
@@ -1049,7 +1108,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
     if (reverse()) sig += "|dir=rev";  // decision 84; Forward = the old key
     const RoiState st = roiOverride ? *roiOverride : currentRoiState();
     if (st.valid) {
-      if (st.active)
+      if (st.active && st.follow)  // decision 87: the moving crop (its path hash) and its size
+        sig += "|roi=follow" + std::to_string(st.path) + "," + std::to_string(st.box.w) + "," +
+               std::to_string(st.box.h) + ",k" + std::to_string(int(st.mask));
+      else if (st.active)
         sig += "|roi=" + std::to_string(st.box.x) + "," + std::to_string(st.box.y) + "," +
                std::to_string(st.box.w) + "," + std::to_string(st.box.h) + ",k" +
                std::to_string(int(st.mask));
@@ -1064,7 +1126,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     bool mask = false;
     roiMargin_->getValue(margin);
     roiMask_->getValue(mask);
-    return "m" + std::to_string(margin) + "k" + std::to_string(int(mask));
+    // Decision 87: Follow Subject on adds "f1"; off keeps the old settings (and so the old keys).
+    return "m" + std::to_string(margin) + "k" + std::to_string(int(mask)) + (roiFollow() ? "f1" : "");
   }
 
   // The saved ROI state, valid only while the ROI settings still match the ones it was made with.
@@ -1373,8 +1436,15 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
     // Decision 63: the crop. Without an alpha matte the box is the whole frame.
     RoiState roi;
-    if (!computeRoi(first, n, fullW, fullH, roi, err)) return err.empty() ? prepCancelled() : error(err);
+    FollowPath path;
+    if (!computeRoi(first, n, fullW, fullH, roi, path, err)) return err.empty() ? prepCancelled() : error(err);
     const bool useRoi = roi.active;
+    // Decisions 84/87: the frames the model sees, in its order; Follow Subject skips the empty-alpha frames
+    // (black at render) and plans each run of frames between them on its own.
+    const bool rev = reverse();
+    const bool follow = roi.follow;
+    const std::vector<int> staged = stagedFrames(n, rev, follow ? &path.empty : nullptr);
+    const int ns = int(staged.size());
     // Decision 72: no 6K. Checked on what the model sees (the crop), before anything is staged.
     if (std::max(roi.box.w, roi.box.h) >= kMaxLongSide)
       return error(std::string(useRoi ? "The region of interest" : "The frame") + " is " +
@@ -1396,6 +1466,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
     headroom_->getValue(head);
     chunkSize_->getValue(chunkMode);
     merge_->getValue(mergeMode);
+    if (follow && followChunkMode(chunkMode) != chunkMode) {
+      LOGI("process: follow subject: Chunk Size Auto takes Quarter (33 frames)");
+      chunkMode = followChunkMode(chunkMode);
+    }
     // Frame Hold (74/75). Auto plans its chunks after staging, from the motion measured while
     // staging; memory is checked before that against the worst case (4x), which bounds any plan.
     const int hold = frameHold();
@@ -1407,7 +1481,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     bool runUnload = unload;
     // Decision 82: Memory Auto picks the tier now, from the free GPU memory, the host RAM and the crop.
     if (nodeTier == MemoryTier::Auto) {
-      tier = pickAutoTier(memProbe(), chunkMode, prec == 1, roi.box.w, roi.box.h, n, runUnload, head, planHold,
+      tier = pickAutoTier(memProbe(), chunkMode, prec == 1, roi.box.w, roi.box.h, ns, runUnload, head, planHold,
                           diskOK);
       if (offloadTier(tier) && prec == 0) {
         // Offloading runs fp8: a bf16 node is not switched silently (34); the preflight offers it.
@@ -1417,12 +1491,14 @@ class AlphaGenEffect : public OFX::ImageEffect {
       }
       LOGI("memory auto -> %s", kMemoryTierNames[int(tier)]);
     }
-    offload = offloadFor(memProbe(), tier, n, roi.box.w, roi.box.h, diskOK);
+    offload = offloadFor(memProbe(), tier, ns, roi.box.w, roi.box.h, diskOK);
     auto plan = [&] {
-      const RunPlan rp = planRun(memProbe(), chunkMode, prec == 1, tier, offload, roi.box.w, roi.box.h, n, runUnload,
+      const RunPlan rp = planRun(memProbe(), chunkMode, prec == 1, tier, offload, roi.box.w, roi.box.h, ns, runUnload,
                                  head, hold);
       sizeIdx = rp.sizeIdx, runUnload = rp.unload, overlap = rp.overlap, modelFrames = rp.modelFrames;
       chunks = rp.chunks;
+      // Decision 87: per segment (no chunk spans a skipped frame); segments are shorter, so the memory holds.
+      if (follow && hold != 0) chunks = planSegments(segmentLengths(staged), sizeIdx, hold, overlap, {});
       LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s; memory %s, offload %s, "
            "unload %s", kChunkSizeNames[chunkMode], kSizeLen[sizeIdx], overlap,
            kFrameHoldNames[std::min(4, std::max(0, frameHoldIndex()))], kMergeNames[mergeMode],
@@ -1432,7 +1508,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     std::string vramJson;
     MemoryTier switchTo = MemoryTier::Fast;
     Preflight pf =
-        preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, false, runUnload, switchTo, vramJson);
+        preflight(modelFrames, roi.box.w, roi.box.h, ns, tier, offload, diskOK, false, runUnload, switchTo, vramJson);
     if (pf == Preflight::SwitchTier) {
       // Decision 82: the user said Yes to an offloading tier. The node shows it (an explicit tier on the
       // node, Auto stays Auto; Precision fp8), so render's cache key and later runs match this one.
@@ -1443,11 +1519,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
       setPrecisionIfChanged(1);
       refreshSetupUi();
       tier = switchTo;
-      offload = offloadFor(memProbe(), tier, n, roi.box.w, roi.box.h, diskOK);
+      offload = offloadFor(memProbe(), tier, ns, roi.box.w, roi.box.h, diskOK);
       prec = 1;
       runUnload = unload;
       plan();
-      pf = preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, true, runUnload, switchTo, vramJson);
+      pf = preflight(modelFrames, roi.box.w, roi.box.h, ns, tier, offload, diskOK, true, runUnload, switchTo, vramJson);
     }
     if (pf != Preflight::Go) return;
     if (runUnload && !unload) {
@@ -1474,27 +1550,26 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
     // Decision 84: staged position s holds frame stagedOffset(s); keys and thumbs stay in frame order (the
     // matte index), the manifest gets the keys in staged order (each matte lands under its own frame's key).
-    const bool rev = reverse();
-    std::vector<std::string> keys(n);
+    std::vector<std::string> keys(n, emptyAlphaKey());  // decision 87: skipped frames keep the empty-alpha key
     int w = 0, h = 0;
     const int cw = roi.box.w, ch = roi.box.h;  // what the model sees
     FrameWriter writer;
     std::vector<uint16_t> frame;
-    std::unique_ptr<MotionAnalyzer> analyzer;  // Auto Frame Hold (75)
+    std::unique_ptr<MotionAnalyzer> analyzer;  // Auto Frame Hold (75), on the crop as the model sees it (87 too)
     if (hold == 0) analyzer.reset(new MotionAnalyzer(cw, ch));
     // Black Out Outside ROI: the source times its own alpha matte, in the source's colour space
     // (black stays near black after the colour conversion). run_plan.h, shared with the CLI.
     CropStager stager(roi.box, fullW, useRoi, roi.mask, analyzer.get());
-    std::vector<double> motion(n, 0.0);
+    std::vector<double> motion(size_t(ns), 0.0);
     std::vector<float> thumbs(size_t(n) * kThumbSize);  // the run's matte index (80), in frame order
     const auto t0 = std::chrono::steady_clock::now();
-    for (int s = 0; s < n; ++s) {
-      if (!prepFrame(1, s, n, t0)) {
+    for (int s = 0; s < ns; ++s) {
+      if (!prepFrame(1, s, ns, t0)) {
         writer.close();
         unlink(input.c_str());
         return prepCancelled();
       }
-      const int f = stagedOffset(s, n, rev);
+      const int f = staged[size_t(s)];
       std::unique_ptr<OFX::Image> img;
       try {
         img.reset(src_->fetchImage(double(first + f)));
@@ -1515,7 +1590,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
           return error("Only 32-bit float images are supported.");
         if (w != fullW || h != fullH)
           return error("Source frame size differs from the clip's region of definition.");
-        if (!writer.open(input, cw, ch, n, err)) {
+        if (!writer.open(input, cw, ch, ns, err)) {
           unlink(input.c_str());
           return error(err);
         }
@@ -1526,8 +1601,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return error("Source frames differ in size within the clip.");
       }
       const int sc = img->getPixelComponents() == OFX::ePixelComponentRGBA ? 4 : 3;
+      if (follow) stager.setOrigin(path.x[size_t(f)], path.y[size_t(f)]);  // decision 87: this frame's crop
+      const int y0 = follow ? path.y[size_t(f)] : roi.box.y;
       for (int row = 0; row < ch; ++row) {
-        const int srcRow = roi.box.y + row;
+        const int srcRow = y0 + row;
         stager.row(row, static_cast<const float*>(img->getPixelAddress(b.x1, b.y2 - 1 - srcRow)), sc,
                    frame.data() + size_t(row) * cw * 3);
       }
@@ -1545,10 +1622,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
     if (prep_) prep_->set(1.0, "Starting the job", true);
     const double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    LOGI("process: staged %d frames in %.2f s (%.1f ms/frame), %.1f MB in %s", n, sec,
-         1000.0 * sec / n, double(n) * cw * ch * 6 / 1048576.0, input.c_str());
+    LOGI("process: staged %d frames in %.2f s (%.1f ms/frame), %.1f MB in %s", ns, sec,
+         1000.0 * sec / ns, double(ns) * cw * ch * 6 / 1048576.0, input.c_str());
     if (hold == 0) {
-      chunks = planAutoChunks(autoHolds(motion), sizeIdx);
+      chunks = follow ? planSegments(segmentLengths(staged), sizeIdx, 0, 0, motion)
+                      : planAutoChunks(autoHolds(motion), sizeIdx);
       std::vector<double> sorted(motion.begin() + 1, motion.end());
       std::sort(sorted.begin(), sorted.end());
       std::string plan;
@@ -1559,9 +1637,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
       LOGI("process: auto hold: motion px/frame median %.1f, max %.1f; %d chunk(s) %s; %d model frames "
            "for %d frames",
            sorted.empty() ? 0.0 : sorted[sorted.size() / 2], sorted.empty() ? 0.0 : sorted.back(),
-           int(chunks.size()), plan.c_str(), total, n);
+           int(chunks.size()), plan.c_str(), total, ns);
       std::string per;
-      for (int f = 1; f < n; ++f) per += (f > 1 ? " " : "") + std::to_string(int(std::lround(motion[f])));
+      for (int f = 1; f < ns; ++f) per += (f > 1 ? " " : "") + std::to_string(int(std::lround(motion[f])));
       LOGD("process: auto hold: motion per frame %s", per.c_str());
     }
 
@@ -1571,12 +1649,23 @@ class AlphaGenEffect : public OFX::ImageEffect {
     simulate_->getValue(sim);
     ManifestSpec ms;
     ms.jobId = jobId, ms.nodeId = nodeId_, ms.input = input;
-    ms.width = cw, ms.height = ch, ms.fullWidth = w, ms.fullHeight = h, ms.frames = n;
+    ms.width = cw, ms.height = ch, ms.fullWidth = w, ms.fullHeight = h, ms.frames = ns;
     ms.useRoi = useRoi, ms.roi = roi.box;
     ms.flowMerge = mergeMode == 1;
     ms.chunks = chunks, ms.overlap = overlap;
-    for (int s = 0; s < n; ++s) ms.keys.push_back(keys[size_t(stagedOffset(s, n, rev))]);
+    for (int s = 0; s < ns; ++s) ms.keys.push_back(keys[size_t(staged[size_t(s)])]);
     ms.reverse = rev, ms.firstFrame = range.first + 1;
+    if (follow) {  // decision 87: each matte goes back at its own crop; numbers skip the empty frames
+      for (int f : staged) {
+        ms.roiPath.emplace_back(path.x[size_t(f)], path.y[size_t(f)]);
+        ms.frameNumbers.push_back(range.first + 1 + f);
+      }
+      ms.roi = {ms.roiPath[0].first, ms.roiPath[0].second, cw, ch};
+      const bool retry = !cfg.count("follow_retry") || cfg.at("follow_retry") != "0";
+      if (retry) ms.emptyRetryOverlap = kSizeOverlap[sizeIdx];
+      LOGI("process: follow subject: %d of %d frames staged in %zu segment(s); empty-chunk retry %s", ns, n,
+           segmentLengths(staged).size(), retry ? "on" : "off (follow_retry=0)");
+    }
     ms.cacheRoot = root;
     ms.worker = resourcesDir() + (useDummy() ? "/worker/dummy_worker.py" : "/worker/ltx_worker.py");
     // Input Colour: the mode and the colourspace the host delivered the frames in (worker:
@@ -1597,7 +1686,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     ms.precision = effectivePrecision(prec), ms.memory = kMemoryTierKeys[int(tier)], ms.offload = offloadArg(offload);
     ms.simVramGB = simVramGB(), ms.simRamGB = simRamGB(), ms.vramJson = vramJson;
     ms.flamePid = getpid();
-    ms.title = "LTX Alpha Gen - " + std::to_string(n) + " frames";
+    ms.title = "LTX Alpha Gen - " + std::to_string(ns) + " frames";
     const std::string manifest = stagingDir() + "/ltxag_job_" + jobId + ".json";
     {
       std::ofstream mf(manifest);
@@ -1617,18 +1706,21 @@ class AlphaGenEffect : public OFX::ImageEffect {
     else
       LOGW("process: matte index not written (%s): render will need the exact source", indexErr.c_str());
     setIfChanged(roiState_, formatRoiState(roi));  // render keys on it from now on
-    if (range.set)  // "Crop 1536x896, frames 37-160"; Flame cuts at ~30 characters (four-digit numbers may be cut)
-      setIfChanged(roiInfo_, (useRoi ? "Crop " + std::to_string(roi.box.w) + "x" + std::to_string(roi.box.h)
-                                     : std::string("No crop")) + ", " + rangeText);
+    // "Crop 1536x896" / "Follow 768x512" (87); Flame cuts at ~30 characters (four-digit numbers may be cut)
+    const std::string cropText = std::string(follow ? "Follow " : "Crop ") + std::to_string(roi.box.w) + "x" +
+                                 std::to_string(roi.box.h);
+    if (range.set)  // "Crop 1536x896, frames 37-160"
+      setIfChanged(roiInfo_, (useRoi ? cropText : std::string("No crop")) + ", " + rangeText);
+    else if (follow && path.emptyCount())  // "Follow 768x512, 31 empty"
+      setIfChanged(roiInfo_, cropText + ", " + std::to_string(path.emptyCount()) + " empty");
     else
-      setIfChanged(roiInfo_, useRoi ? "Crop " + std::to_string(roi.box.w) + "x" + std::to_string(roi.box.h)
-                                    : std::string("None (alpha opaque)"));
-    markPending(root, keys, getpid());
+      setIfChanged(roiInfo_, useRoi ? cropText : std::string("None (alpha opaque)"));
+    markPending(root, ms.keys, getpid());  // the staged frames (87: not the skipped ones)
     const bool ok = launchDetached(
         {jobPython, "-I", "-B", resourcesDir() + "/worker/job.py", manifest},
         cleanEnvironment({"LTXAG_LOG_LEVEL=" + level}), err);
     if (!ok) {
-      clearPending(root, keys);
+      clearPending(root, ms.keys);
       unlink(input.c_str());
       unlink(manifest.c_str());
       unlink(indexPath(root, jobId).c_str());
@@ -1893,6 +1985,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::BooleanParam* roiLimit_;
   OFX::StringParam* roiState_;
   OFX::StringParam* roiInfo_;
+  OFX::BooleanParam* roiFollow_;
   OFX::ChoiceParam* colourMode_;
   OFX::ChoiceParam* legacyColour_;
   OFX::StringParam* status_;
@@ -2182,7 +2275,7 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
       place(*p, gMotion);
     }
 
-    // --- ROI (4 rows; decision 63): the matte is the picture's own alpha ---
+    // --- ROI (5 rows; decisions 63, 87): the matte is the picture's own alpha ---
     auto* gRoi = group("grpRoi", "ROI (Alpha)", main);
     place(*label(kPRoiInfo, "ROI", "Alpha = ROI"), gRoi);
     auto* rmargin = labelled(desc.defineIntParam(kPRoiMargin), "ROI Margin (px)",
@@ -2203,6 +2296,13 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
                             "reprocessing needed).");
     rlimit->setDefault(false);
     place(*rlimit, gRoi);
+    // Decision 87: a boolean, not a Fixed / Follow dropdown: a choice takes 2 rows and the column has 1 left.
+    auto* rfollow = labelled(desc.defineBooleanParam(kPRoiFollow), "Follow Subject",
+                             "Off: one crop around the alpha of all frames. On: a crop that moves with the "
+                             "alpha, sized for the largest frame; frames with an empty alpha get a black matte. "
+                             "For subjects that move across the frame.");
+    rfollow->setDefault(false);
+    place(*rfollow, gRoi);
 
     // --- Cache (5 rows) ---
     auto* gCache = group("grpCache", "Cache", main);

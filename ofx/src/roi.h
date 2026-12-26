@@ -4,6 +4,7 @@
 #pragma once
 
 #include <climits>
+#include <vector>
 
 namespace ltxag {
 
@@ -23,6 +24,9 @@ struct RoiBounds {
 struct RoiScan {
   RoiBounds alpha;
   bool alphaVaries = false;
+  // Per-frame bounds (Follow subject, 87): beginFrame() before a frame's rows starts a new entry.
+  std::vector<RoiBounds> frames;
+  void beginFrame() { frames.emplace_back(); }
   // One image row of interleaved floats (comps 3 or 4; 3 has no alpha), y top-down.
   void addRow(const float* px, int comps, int w, int y);
 };
@@ -37,5 +41,20 @@ struct RoiBox {
 // bounds must be non-empty. Result lies inside [0,imgW) x [0,imgH); sides are multiples of 32
 // unless that would exceed the image.
 RoiBox expandRoi(const RoiBounds& bounds, int margin, int imgW, int imgH);
+
+// Decision 87, Follow subject: a crop of one size for the whole run that moves with the alpha. Size = the
+// largest per-frame box + the margin on each side, >= 512, x32, at most the image. Position: the box centre
+// averaged over kFollowSmooth frames (centred, the window shrinks at a run's ends so it never lags), nudged so
+// the frame's own box (and as much margin as fits) stays inside, then clamped inside the image: at an edge the
+// crop stops and the subject drifts out to the side (no padding). Frames with an empty alpha get no crop.
+constexpr int kFollowSmooth = 9;
+struct FollowPath {
+  int w = 0, h = 0;                // crop size
+  std::vector<int> x, y;           // per frame: crop origin, top-down (-1 for an empty frame)
+  std::vector<char> empty;         // per frame: nothing above kRoiThreshold
+  int emptyCount() const;
+};
+// perFrame[f]: frame f's alpha bounds. False if every frame is empty (no crop at all).
+bool followPath(const std::vector<RoiBounds>& perFrame, int margin, int imgW, int imgH, FollowPath& out);
 
 }  // namespace ltxag
