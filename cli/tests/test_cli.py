@@ -449,6 +449,61 @@ class CliTest(unittest.TestCase):
         self.assertEqual(reqs[0]["pid"], reqs[1]["pid"])
         self.assertEqual(descendants_alive(self.state), [])
 
+    def test_follow_ab_script(self) -> None:
+        """tools/follow_ab.py with --dummy: PNG16 RGBA source + reference, Fixed vs Follow at 33 frames, scored."""
+        tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "follow_ab.py")
+        frames, centres = self.pan_clip(os.path.join(self.dir, "pan.ltxa"), n=40, w=768, h=320, empty_first=3)
+        src, ref = os.path.join(self.dir, "src"), os.path.join(self.dir, "ref")
+        os.makedirs(src)
+        os.makedirs(ref)
+        yy, xx = np.mgrid[0:320, 0:768]
+
+        def png16(path: str, px: np.ndarray) -> None:  # 16-bit RGBA or grey, filter 1 (Sub) on odd rows
+            h, w, c = px.shape
+            v = np.round(np.clip(px, 0, 1) * 65535).astype(">u2").view(np.uint8).reshape(h, w * c * 2)
+            rows = []
+            for y in range(h):
+                if y % 2:
+                    sub = v[y].astype(np.int32)
+                    sub[c * 2:] -= v[y, :-c * 2]
+                    rows.append(b"\x01" + (sub & 0xFF).astype(np.uint8).tobytes())
+                else:
+                    rows.append(b"\x00" + v[y].tobytes())
+
+            def chunk(kind: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+            ctype = {1: 0, 3: 2, 4: 6}[c]
+            with open(path, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 16, ctype, 0, 0, 0))
+                        + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+
+        for f in range(40):
+            png16(os.path.join(src, f"plate_v1.{2001 + f:04d}.png"), frames[f].astype(np.float32))
+            cx, cy = centres[f]
+            png16(os.path.join(ref, f"ref.{2001 + f}.png"), ((xx - cx) ** 2 + (yy - cy) ** 2 < 30 ** 2)[..., None]
+                  .astype(np.float32))
+        work = os.path.join(self.dir, "ab")
+        p = subprocess.run([PY, tool, "--src", src, "--ref", ref, "--ltxag-run", RUN, "--state-dir", self.state,
+                            "--work", work, "--chunks", "33", "--dummy", "--job-python", PY],
+                           capture_output=True, text=True, env=self.env, timeout=300)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(slurp(os.path.join(work, "follow_ab.json"), "r"))
+        self.assertEqual((res["frames"], res["first"], res["width"]), (40, 2001, 768))
+        runs = {r["mode"]: r for r in res["runs"]}
+        self.assertEqual(set(runs), {"fixed", "follow"})
+        self.assertTrue(runs["follow"]["record"]["settings"]["roi_follow"])
+        self.assertEqual(runs["follow"]["record"]["skipped_frames"], [2001, 2002, 2003])
+        for mode, r in runs.items():
+            self.assertEqual(r["record"]["state"], "done", mode)
+            sc = r["score"]
+            self.assertEqual(len(sc["per_frame"]), 40)
+            self.assertIsNone(sc["per_frame"][0]["mae"])  # empty alpha: no scoring region
+            # The dummy's matte is the picture's luminance: the white disc scores IoU ~1 inside the ROI.
+            self.assertGreater(sc["mean_iou"], 0.95, mode)
+            self.assertEqual(len(sc["per_chunk"]), len(r["record"]["chunks"]))
+        self.assertIn("follow 33", slurp(os.path.join(work, "follow_ab.txt"), "r"))
+
     def test_formats_and_limit(self) -> None:
         inp = os.path.join(self.dir, "in.ltxa")
         frames = write_ltxa(inp, 320, 200, 9, 4)
