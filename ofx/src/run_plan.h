@@ -131,6 +131,16 @@ class CropStager {
 // under its own frame's key. Forward: s itself (the manifest is unchanged).
 inline int stagedOffset(int s, int n, bool reverse) { return reverse ? n - 1 - s : s; }
 
+// Decision 85: Range In / Out on a clip of clipN frames. Numbers count from 1 at the clip's first frame (OFX
+// time - the clip's first time + 1); 0 = the clip's first (In) / last (Out) frame; clamped to the clip.
+struct FrameRange {
+  int first = 0;     // offset of the range's first frame from the clip's first frame
+  int n = 0;         // frames in the range
+  bool set = false;  // narrower than the whole clip
+};
+// False: no frame is left (In after Out, or In after the clip's end); err says why in plain words.
+bool resolveRange(int in, int out, int clipN, FrameRange& r, std::string& err);
+
 std::string jsonStr(const std::string& s);
 // Value of "key" in JSON written by Python's json.dump (flat objects; "" if absent).
 std::string jsonField(const std::string& j, const std::string& key);

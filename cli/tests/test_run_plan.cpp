@@ -241,8 +241,26 @@ static void testCliPlan(const char* cli) {
   }
 }
 
+// Decision 85: Range In / Out, counted from 1; 0 = the clip's first / last frame; clamped; empty = an error.
+static void testRange() {
+  FrameRange r;
+  std::string err;
+  CHECK(resolveRange(0, 0, 50, r, err) && r.first == 0 && r.n == 50 && !r.set);
+  CHECK(resolveRange(1, 50, 50, r, err) && r.first == 0 && r.n == 50 && !r.set);
+  CHECK(resolveRange(11, 40, 50, r, err) && r.first == 10 && r.n == 30 && r.set);
+  CHECK(resolveRange(31, 0, 50, r, err) && r.first == 30 && r.n == 20 && r.set);
+  CHECK(resolveRange(0, 10, 50, r, err) && r.first == 0 && r.n == 10 && r.set);
+  CHECK(resolveRange(40, 99, 50, r, err) && r.first == 39 && r.n == 11 && r.set);  // Out clamped
+  CHECK(resolveRange(7, 7, 50, r, err) && r.first == 6 && r.n == 1);
+  err.clear();
+  CHECK(!resolveRange(45, 40, 50, r, err) && err.find("after Range Out") != std::string::npos);
+  err.clear();
+  CHECK(!resolveRange(60, 0, 50, r, err) && err.find("last frame (50)") != std::string::npos);
+}
+
 int main(int argc, char** argv) {
   testManifest();
+  testRange();
   testStager();
   if (argc > 1) testCliPlan(argv[1]);
   if (failures) {

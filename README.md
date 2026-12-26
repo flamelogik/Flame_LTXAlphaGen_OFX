@@ -11,7 +11,7 @@ Silicon on macOS. There is no cloud service and no ComfyUI.
 > NVIDIA GPUs and on macOS with Apple Silicon (much slower; see [macOS](#macos-apple-silicon)).
 > New in 1.1: the **Memory** setting, so NVIDIA cards with 8 to 32 GB can run it too, given
 > plenty of system RAM (see [Memory](#memory)). Earlier: **Input Colour Auto** (1.0), **Frame
-> Hold** for fast motion (0.2.1, see [Motion](#motion)), `MATTE MISSING` instead of a silent
+> Hold** for fast motion (0.2.1, see [Frames](#frames)), `MATTE MISSING` instead of a silent
 > pass-through (0.2), and the fp16 model copy for M1-family Macs (0.1.5).
 > See [Status and roadmap](#status-and-roadmap) for what is not built yet.
 
@@ -439,7 +439,7 @@ as not using it. It is not supported, and it has not been measured on a 32 GB ma
 ## Controls
 
 The node has two tabs. The first has six columns: **Alpha Gen**, **GPU Memory**, **Chunking**,
-**Motion**, **ROI (Alpha)** and **Cache**; the **Setup** tab has **Advanced**, **Licence**,
+**Frames**, **ROI (Alpha)** and **Cache**; the **Setup** tab has **Advanced**, **Licence**,
 **Models** and **Support**.
 Settings marked *per user* are shared by all your nodes and projects; the others are saved with
 each node.
@@ -460,7 +460,7 @@ each node.
   Flame delivers, has its own cached mattes. Nodes saved with an older version keep working:
   Bypass stays Bypass, any other colour space becomes Auto (check the clip's tag).
 - **Process**: generate mattes for the whole clip in the background. It always processes the
-  whole clip connected to the node.
+  whole clip connected to the node, or its Range In / Out (see [Frames](#frames)).
 - **Status**: the state of this node's last job (processing, done, failed, cancelled).
 - **Show Marker**: on frames without a matte, the matte output shows faint diagonal stripes with
   a caption: `NOT PROCESSED`, `PROCESSING`, `FAILED`, `CANCELLED`, `SETUP REQUIRED`,
@@ -500,7 +500,7 @@ each node.
     showing a ghost. It takes a few seconds per seam, small next to the model time. It does not
     fix a switch of the main object (see How it works).
 
-### Motion
+### Frames
 
 - **Frame Hold**: for fast motion. The model packs 8 frames into each of its time steps, so an
   edge that moves a long way within 8 frames can come out soft, lagging or jittery. `2x`, `4x`
@@ -519,6 +519,14 @@ each node.
   frame or is hidden at the start: starting where the subject is clear can help the model find it. Each
   frame still gets its own matte. Changing it needs a new Process (the mattes are cached
   separately).
+- **Range In** / **Range Out** (0 = the whole clip): process only part of the clip. The numbers
+  count from 1 at the clip's first frame (in a Batch that starts at frame 1, the frame numbers
+  Flame shows). 0 in Range In means from the start, 0 in Range Out to the end. Process then reads
+  and processes only those frames, so the ROI and the motion are measured over the range only,
+  which keeps the crop tight when the subject moves a lot over the whole shot. Frames outside the
+  range get a black matte. If you widen the range later, the new frames show `NOT PROCESSED`
+  until you press Process again; narrowing it needs no new Process. The ROI field and the Status
+  show the range of the last Process.
 
 ### ROI (Alpha)
 
@@ -526,7 +534,7 @@ Optional. Put your subject's matte in the **alpha channel of the picture** that 
 node (it does not need to be exact; a loose garbage matte is fine) to tell the model where to look.
 There is no separate input and no switch: if the alpha is fully opaque in every frame, there is
 no ROI and the whole frame is processed. If the alpha is a matte, the plugin takes its bounding
-box over the **whole clip**, adds a margin, and shows the model only that crop. The result is
+box over the **whole clip** (or its Range In / Out), adds a margin, and shows the model only that crop. The result is
 placed back into a black full-size frame, so the output always matches the source. Besides
 steering the model, a small crop needs far less GPU memory and time. The first field of the
 column shows what the last Process did (`Crop 800x1056` or `None (alpha opaque)`).
@@ -624,7 +632,8 @@ from the picture's alpha; logging and Collect Logs.
 
 - Disk staging for very long clips. The whole clip is staged in `/dev/shm` (about 12.5 MB per HD
   frame), which limits very long or very large clips.
-- Processing only the frames that are not cached yet. Process always processes the whole clip.
+- Processing only the frames that are not cached yet. Process always processes the whole clip
+  (or the whole Range In / Out).
 
 ## Support and logs
 

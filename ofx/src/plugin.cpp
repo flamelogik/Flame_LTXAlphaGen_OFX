@@ -135,6 +135,8 @@ constexpr const char* kPMerge = "mergeMode";
 // [Motion]
 constexpr const char* kPFrameHold = "frameHold";
 constexpr const char* kPReverse = "reverse";  // decision 84
+constexpr const char* kPRangeIn = "rangeIn";    // decision 85
+constexpr const char* kPRangeOut = "rangeOut";
 // [GPU Memory]
 constexpr const char* kPMemory = "memoryTier";  // decision 82: Auto / Fast / Balanced / Low Memory (offload.h)
 // [ROI]
@@ -372,6 +374,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     chunkSize_ = fetchChoiceParam(kPChunkSize);
     frameHold_ = fetchChoiceParam(kPFrameHold);
     reverse_ = fetchBooleanParam(kPReverse);
+    rangeIn_ = fetchIntParam(kPRangeIn);
+    rangeOut_ = fetchIntParam(kPRangeOut);
     memory_ = fetchChoiceParam(kPMemory);
     legacyOffload_ = fetchChoiceParam(kPOffload);
     merge_ = fetchChoiceParam(kPMerge);
@@ -572,6 +576,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     std::vector<float> matte;
     std::string message, caption;
     bool passThrough = false;  // never processed: source + white matte (decision 71)
+    bool note = false;         // the message is a note, not a warning (outside the range, 85)
     bool failRender = false;   // processed, but no matte: loud marker, then fail the render
     const OfxRectI db = out->getBounds();
     OfxRectI sb = db;
@@ -621,9 +626,20 @@ class AlphaGenEffect : public OFX::ImageEffect {
           frame = int(std::lround(args.time)) - idx->first;
           if (frame >= 0 && frame < idx->count()) key = idx->keys[size_t(frame)];
         }
+        // Decision 85: frames outside Range In / Out get a black matte, processed or not. An empty range
+        // (Process refuses it) counts as no range here.
+        FrameRange fr;
+        std::string rangeErr;
+        const int clipFirst = int(std::lround(src_->getFrameRange().min));
+        const int rel = int(std::lround(args.time)) - clipFirst;
+        const bool outside = frameRange(fr, rangeErr) && fr.set && (rel < fr.first || rel >= fr.first + fr.n);
         std::vector<uint16_t> half;
         double diff = -1.0;
-        if (!key.empty() && readMatte(cacheRoot(), key, w, h, half)) {
+        if (outside) {
+          matte.assign(size_t(w) * h, 0.0f);
+          message = "Outside Range In / Out: black matte.";
+          note = true;
+        } else if (!key.empty() && readMatte(cacheRoot(), key, w, h, half)) {
           matte.resize(half.size());
           halfToFloat(half.data(), matte.data(), matte.size());
           applyRoiLimit(*src, matte, w, h);
@@ -641,6 +657,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
         } else if (!key.empty() && isPending(cacheRoot(), key)) {
           message = "Processing: this frame is not ready yet.";
           caption = "PROCESSING";
+        } else if (idx && (frame < 0 || frame >= idx->count())) {
+          // Decision 85: the range (or the clip) grew since Process; this frame was never processed.
+          message = "Not processed: this frame was outside the frames of the last Process. Press Process.";
+          caption = "NOT PROCESSED";
         } else if (!processedBefore()) {
           message = "Not processed: press Process.";
           caption = "NOT PROCESSED";
@@ -665,7 +685,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
           }
         }
         LOGD("render t=%g key=%s %s%s source difference %.4f", args.time, key.c_str(),
-             matte.empty() ? caption.c_str() : "cache hit", idx ? " (run index)" : "", diff);
+             outside ? "outside the range" : matte.empty() ? caption.c_str() : "cache hit", idx ? " (run index)" : "",
+             diff);
       }
     }
 
@@ -731,7 +752,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
       if (message.empty())  // a hit with a changed source has a message but no caption (80)
         clearPersistentMessage();
       else
-        setPersistentMessage(failRender ? OFX::Message::eMessageError : OFX::Message::eMessageWarning,
+        setPersistentMessage(failRender ? OFX::Message::eMessageError
+                             : note     ? OFX::Message::eMessageMessage
+                                        : OFX::Message::eMessageWarning,
                              "", message);
     } catch (const std::exception& e) {
       LOGW("render: persistent message FAILED: %s", e.what());
@@ -907,7 +930,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const bool closed = gateClosed();
     for (const char* p : {kPColourMode, kPProcess, kPShowMarker, kPPurgeNode, kPPrecision, kPUnload,
                           kPHeadroom, kPSaveDefault, kPChunkSize, kPMerge,
-                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPMemory, kPReverse}) {
+                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPMemory, kPReverse, kPRangeIn, kPRangeOut}) {
       // Decision 82: Balanced / Low Memory fix the precision at fp8; the tiers are CUDA only.
       const bool on = !closed && !(!std::strcmp(p, kPPrecision) && offloadTier(memoryTier())) &&
                       !(!std::strcmp(p, kPMemory) && kMps);
@@ -982,6 +1005,15 @@ class AlphaGenEffect : public OFX::ImageEffect {
   int frameHold() {
     const int idx = frameHoldIndex();
     return kFrameHolds[std::min(std::max(idx, 0), 4)];  // 0 = Auto
+  }
+
+  // Decision 85: Range In / Out on the Source clip (run_plan.h resolveRange). False: the range is empty.
+  bool frameRange(FrameRange& r, std::string& err) {
+    int in = 0, out = 0;
+    rangeIn_->getValue(in);
+    rangeOut_->getValue(out);
+    const OfxRangeD cr = src_->getFrameRange();
+    return resolveRange(in, out, int(std::lround(cr.max)) - int(std::lround(cr.min)) + 1, r, err);
   }
 
   // Decision 84: the model sees the frames last to first.
@@ -1274,8 +1306,21 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return error("No models found in the Model Folder: " + modelDir);
     }
     const OfxRangeD r = src_->getFrameRange();
-    const int first = int(std::lround(r.min));
-    const int n = int(std::lround(r.max)) - first + 1;
+    const int clipFirst = int(std::lround(r.min));
+    const int clipN = int(std::lround(r.max)) - clipFirst + 1;
+    // Decision 85: only the frames of Range In / Out are read, scanned, staged and processed.
+    FrameRange range;
+    std::string rangeErr;
+    if (!frameRange(range, rangeErr)) return error(rangeErr);
+    const int first = clipFirst + range.first;
+    const int n = range.n;
+    // "frames 37-160" in the Status and ROI fields when a range is set (numbers as Range In / Out count).
+    const std::string rangeText = range.set ? "frames " + std::to_string(range.first + 1) + "-" +
+                                                  std::to_string(range.first + range.n)
+                                            : std::string();
+    if (range.set)
+      LOGI("process: Range In/Out: %s of the clip's %d (OFX times %d-%d)", rangeText.c_str(), clipN, first,
+           first + n - 1);
     const OfxRectD rod = src_->getRegionOfDefinition(time);
     const int fullW = int(std::lround(rod.x2 - rod.x1)), fullH = int(std::lround(rod.y2 - rod.y1));
     // job.py needs numpy: the system python3 has it on Rocky 9 but not on macOS, where the job
@@ -1511,7 +1556,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     ms.flowMerge = mergeMode == 1;
     ms.chunks = chunks, ms.overlap = overlap;
     for (int s = 0; s < n; ++s) ms.keys.push_back(keys[size_t(stagedOffset(s, n, rev))]);
-    ms.reverse = rev;
+    ms.reverse = rev, ms.firstFrame = range.first + 1;
     ms.cacheRoot = root;
     ms.worker = resourcesDir() + (useDummy() ? "/worker/dummy_worker.py" : "/worker/ltx_worker.py");
     // Input Colour: the mode and the colourspace the host delivered the frames in (worker:
@@ -1552,8 +1597,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
     else
       LOGW("process: matte index not written (%s): render will need the exact source", indexErr.c_str());
     setIfChanged(roiState_, formatRoiState(roi));  // render keys on it from now on
-    setIfChanged(roiInfo_, useRoi ? "Crop " + std::to_string(roi.box.w) + "x" + std::to_string(roi.box.h)
-                                  : std::string("None (alpha opaque)"));
+    if (range.set)  // <= ~30 characters: "Crop 1536x896, frames 1037-1160"
+      setIfChanged(roiInfo_, (useRoi ? "Crop " + std::to_string(roi.box.w) + "x" + std::to_string(roi.box.h)
+                                     : std::string("No crop")) + ", " + rangeText);
+    else
+      setIfChanged(roiInfo_, useRoi ? "Crop " + std::to_string(roi.box.w) + "x" + std::to_string(roi.box.h)
+                                    : std::string("None (alpha opaque)"));
     markPending(root, keys, getpid());
     const bool ok = launchDetached(
         {jobPython, "-I", "-B", resourcesDir() + "/worker/job.py", manifest},
@@ -1570,7 +1619,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
       std::lock_guard<std::mutex> lock(jobMutex_);
       lastJobId_ = jobId;
     }
-    setIfChanged(status_, "Processing " + std::to_string(n) + " frames");
+    setIfChanged(status_, range.set ? "Processing " + rangeText : "Processing " + std::to_string(n) + " frames");
     LOGI("process: job launched (job python %s, worker %s)", jobPython.c_str(),
          useDummy() ? "dummy" : ltxPython.c_str());
     startWatcher(jobId, root, keys);
@@ -1811,6 +1860,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::ChoiceParam* chunkSize_;
   OFX::ChoiceParam* frameHold_;
   OFX::BooleanParam* reverse_;
+  OFX::IntParam* rangeIn_;
+  OFX::IntParam* rangeOut_;
   OFX::ChoiceParam* memory_;
   OFX::ChoiceParam* legacyOffload_;
   OFX::ChoiceParam* merge_;
@@ -2075,7 +2126,8 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     // --- Motion (2 rows; decisions 52, 74): the 6th column of tab 1 (Alpha Gen, GPU Memory,
     // Chunking, Motion, ROI, Cache), so the Setup page's groups overflow to tab 2, which Flame
     // names after the next page ("Setup").
-    auto* gMotion = group("grpMotion", "Motion", main);
+    // Decision 85: labelled "Frames" since Range In / Out joined it (the group id is unchanged).
+    auto* gMotion = group("grpMotion", "Frames", main);
     auto* hold = labelled(desc.defineChoiceParam(kPFrameHold), "Frame Hold",
                           "For fast motion. The model packs 8 frames into one step, so motion "
                           "within 8 frames can blur the matte. 2x/4x/8x repeat each frame so a "
@@ -2090,6 +2142,20 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
                          "Runs the clip backwards: use it when the subject is clearest at the end.");
     rev->setDefault(false);
     place(*rev, gMotion);
+    // Decision 85: two int fields (1 row each), 0 = the clip's first / last frame, so no on/off switch
+    // (the column has no row left for one) and a new node processes the whole clip as before.
+    auto* rin = labelled(desc.defineIntParam(kPRangeIn), "Range In",
+                         "First frame to process, counted from 1 at the clip's first frame. 0: from the "
+                         "start. Frames outside the range get a black matte.");
+    auto* rout = labelled(desc.defineIntParam(kPRangeOut), "Range Out",
+                          "Last frame to process, counted from 1 at the clip's first frame. 0: to the end.");
+    for (auto* p : {rin, rout}) {
+      p->setRange(0, 1000000);
+      p->setDisplayRange(0, 1000);
+      p->setDefault(0);
+      p->setAnimates(false);
+      place(*p, gMotion);
+    }
 
     // --- ROI (4 rows; decision 63): the matte is the picture's own alpha ---
     auto* gRoi = group("grpRoi", "ROI (Alpha)", main);

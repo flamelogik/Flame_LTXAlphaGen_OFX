@@ -273,6 +273,22 @@ std::string jsonStr(const std::string& s) {
   return o + "\"";
 }
 
+bool resolveRange(int in, int out, int clipN, FrameRange& r, std::string& err) {
+  if (in > 0 && out > 0 && in > out) {
+    err = "Range In (" + std::to_string(in) + ") is after Range Out (" + std::to_string(out) +
+          "). Set In to a frame before Out, or both to 0 for the whole clip.";
+    return false;
+  }
+  const int a = std::max(in, 1), b = out > 0 ? std::min(out, clipN) : clipN;
+  if (a > b) {
+    err = "Range In (" + std::to_string(in) + ") is after the clip's last frame (" + std::to_string(clipN) +
+          "). Set In to a frame of the clip, or both to 0 for the whole clip.";
+    return false;
+  }
+  r.first = a - 1, r.n = b - a + 1, r.set = r.n != clipN;
+  return true;
+}
+
 std::string jsonField(const std::string& j, const std::string& key) {
   const std::string k = "\"" + key + "\": ";
   const auto p = j.find(k);

@@ -409,7 +409,7 @@ const std::vector<std::string> kExpectedParams = {
     "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "mergeMode", "roiMargin",
     "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "simSeconds",
     "simulate", "simNeedGB", "pythonPath", "enforceGate", "autoRefresh", "useDummy", "initialized", "nodeId",
-    "refreshTick", "roiState", "version", "memoryTier", "offload", "reverse"};
+    "refreshTick", "roiState", "version", "memoryTier", "offload", "reverse", "rangeIn", "rangeOut"};
 
 void testDescribe(Ctx& c) {
   OfxPlugin* p = c.host->plugin();
@@ -754,6 +754,74 @@ void testReverse(Ctx& c) {
     checkMatte(in2->render(f), fast, f, [](const float* s, int, int) { return luma(s); }, 4e-3f,
                "reverse auto hold frame " + std::to_string(f));
   checkClean(*in2);
+}
+
+// Decision 85: Range In / Out (counted from 1 at the clip's first frame). Process reads only the range's
+// frames; frames outside get a black matte (the plain source on the image output, render OK, a note);
+// frames the range gained since Process show NOT PROCESSED (no failure); a narrower range needs no Process;
+// an empty range is an error. With Reverse the range runs last to first.
+void testRange(Ctx& c) {
+  c.readyConfig();
+  Scene sc{320, 240, 50, AlphaMode::Opaque};
+  auto fetched = std::make_shared<std::set<int>>();
+  auto in = c.node(sc, [sc, fetched](int f, int, int, std::vector<float>& px) {
+    fetched->insert(f);
+    sc.frame(f, px);
+  });
+  c.readyConfig(in.get());
+  auto lumaOf = [](const float* s, int, int) { return luma(s); };
+  auto black = [](const float*, int, int) { return 0.0f; };
+  in->setInt("rangeIn", 11);  // frames 11-40 = OFX times 10-39
+  in->setInt("rangeOut", 40);
+  fetched->clear();
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "range job " + j.state + " " + j.message);
+  CHECK(jsonField(j.json, "frames_done") == "30", "30 frames processed: " + jsonField(j.json, "frames_done"));
+  CHECK(!fetched->empty() && *fetched->begin() == 10 && *fetched->rbegin() == 39,
+        "Process fetched only the range: " + std::to_string(fetched->empty() ? -1 : *fetched->begin()) + "-" +
+            std::to_string(fetched->empty() ? -1 : *fetched->rbegin()));
+  CHECK(contains(in->getString("roiInfo"), "frames 11-40"), "ROI field names the range: " + in->getString("roiInfo"));
+  CHECK(contains(fakeProgress(), "frames 11–40 of 30"), "progress uses the range's frame numbers");
+  for (int f : {10, 25, 39}) {
+    checkMatte(in->render(f), sc, f, lumaOf, 4e-3f, "in range t=" + std::to_string(f));
+    CHECK(in->persistent.empty(), "in range footer: " + in->persistent);
+  }
+  for (int f : {0, 9, 40, 49}) {
+    checkMatte(in->render(f), sc, f, black, 0.0f, "outside the range t=" + std::to_string(f));
+    CHECK(contains(in->persistent, "Outside Range"), "outside the range footer: " + in->persistent);
+  }
+  // The range grows: the new frames were never processed (a marker, no failed render).
+  in->setInt("rangeIn", 1);
+  checkMarker(in->render(5), "a frame the range gained");
+  CHECK(contains(in->persistent, "Not processed"), "gained frame footer: " + in->persistent);
+  checkMatte(in->render(20), sc, 20, lumaOf, 4e-3f, "still processed t=20");
+  // A narrower range needs no Process.
+  in->setInt("rangeIn", 21);
+  checkMatte(in->render(15), sc, 15, black, 0.0f, "narrowed away t=15");
+  checkMatte(in->render(30), sc, 30, lumaOf, 4e-3f, "narrowed, kept t=30");
+  checkClean(*in);
+  // Empty ranges are refused before anything is read.
+  for (auto io : {std::make_pair(45, 40), std::make_pair(60, 0)}) {
+    in->setInt("rangeIn", io.first);
+    in->setInt("rangeOut", io.second);
+    const size_t m = in->messages.size();
+    fetched->clear();
+    in->press("process");
+    CHECK(in->messages.size() == m + 1 && contains(in->messages.back().text, "Range In"),
+          "empty range " + std::to_string(io.first) + "-" + std::to_string(io.second) + " refused: " +
+              (in->messages.size() > m ? in->messages.back().text : std::string("no message")));
+    CHECK(fetched->empty(), "nothing fetched for an empty range");
+  }
+  // Reverse within a range: the range's last frame first; each frame keeps its own matte.
+  in->setInt("rangeIn", 31);
+  in->setInt("rangeOut", 0);  // to the end: frames 31-50
+  in->setBool("reverse", true);
+  j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "reverse range job " + j.state + " " + j.message);
+  CHECK(contains(fakeProgress(), "frames 50–31 of 20"), "reverse range counts down from frame 50");
+  for (int f : {30, 40, 49}) checkMatte(in->render(f), sc, f, lumaOf, 4e-3f, "reverse range t=" + std::to_string(f));
+  checkMatte(in->render(29), sc, 29, black, 0.0f, "before the reverse range t=29");
+  checkClean(*in);
 }
 
 // Decision 80: a matte made by Process stays valid until the user reprocesses. A source that is
@@ -1637,7 +1705,8 @@ int main(int argc, char** argv) {
   const std::vector<Test> fast = {
       {"describe", testDescribe},     {"create_instance", testCreate},   {"colour_migration", testColourMigration},   {"gate", testGate},
       {"not_processed", testNotProcessed}, {"process_chunks_merge_purge", testProcess},
-      {"auto_hold", testAutoHold},    {"reverse", testReverse},          {"source_changed", testSourceChanged},
+      {"auto_hold", testAutoHold},    {"reverse", testReverse},          {"range", testRange},
+      {"source_changed", testSourceChanged},
       {"roi", testRoi},               {"cancel", testCancel},            {"failures", testFailures},
       {"too_large", testTooLarge},    {"memory_warning", testMemoryWarning}, {"prep_window", testPrepWindow},
       {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8}, {"memory_tiers", testMemoryTiers},
