@@ -57,6 +57,13 @@ Stdlib only, run by the system python3; launched by Download with `HF_TOKEN` in 
 - Lightricks' repo ships **no `uv.lock`**; without one every install would resolve the newest
   versions of that day. So we ship the lockfile resolved at the pinned commit (torch 2.13.0+cu132,
   ltx-core 1.4.2); Setup copies it in and runs `uv sync --frozen`.
+- **A locked file can change on its server** (#12, 2026-12-26: PyTorch replaced the three
+  `torchaudio 2.11.1+cu132` wheels on both its test and stable channels; same version, new sha256), which breaks
+  every fresh install. Fix = refresh those hashes (versions unchanged) + a real-model check. Guard:
+  `scripts/check_lock_hashes.py` compares every locked hash with what PyPI's JSON API and the PyTorch indexes publish
+  (no downloads, ~40 s), run daily by `.github/workflows/lock-check.yml`, which opens an issue on a mismatch. Setup
+  turns uv's "Hash mismatch" into a plain message and does not retry it (`LockMismatch`). Hosting the wheels
+  ourselves only if it recurs (user, 2026-12-26).
 - The manifest: uv 0.12.18 (size + sha256), the LTX-2 commit, and per file: repo, revision,
   `path` in the Model Folder, `hf_path` in the repo (the LoRA sits at the Alpha-Gen repo root),
   size, sha256; `runtime.uv_cache_bytes` for the bar. **The SHA-256 values come from local copies

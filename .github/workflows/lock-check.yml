@@ -1,0 +1,45 @@
+# Checks every day that each file in the runtime lockfile (helper/ltx2-uv.lock) still has its locked
+# sha256 on its server, without downloading any package (scripts/check_lock_hashes.py). Setup installs
+# with `uv sync --frozen`, so a replaced or removed file breaks every fresh install (#12: PyTorch
+# replaced a torchaudio wheel). On a mismatch the run fails and opens one issue (or comments on the
+# open one), so a maintainer can refresh the lockfile and publish a patch release.
+name: lock-check
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # ubuntu-24.04 ships Python 3.12 (tomllib); the script needs only the standard library.
+      - name: Check the lockfile against the package servers
+        id: check
+        run: |
+          set +e
+          python3 scripts/check_lock_hashes.py > lock-check.txt 2>&1
+          rc=$?
+          cat lock-check.txt
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
+      # Exit 1 = files differ: tell the maintainers. Exit 2 (a server could not be read) only fails the run.
+      - name: Open or update an issue
+        if: failure() && steps.check.outputs.rc == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Runtime lockfile no longer matches the package servers"
+          body="$(printf 'The daily lock check found files whose checksum changed or that are gone. Fresh installs will fail in Setup until the lockfile is refreshed and a patch release is published (see #12).\n\nRun: %s/%s/actions/runs/%s\n\n```\n%s\n```' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(cat lock-check.txt)")"
+          num="$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')"
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --title "$title" --label bug --body "$body"
+          fi

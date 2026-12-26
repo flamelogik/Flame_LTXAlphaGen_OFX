@@ -5,6 +5,15 @@ the hardware test results are on the [releases page](https://github.com/flamelog
 To upgrade: quit Flame, run `install.sh` from the new package, start Flame. Your models, settings
 and cached mattes are kept unless a release says otherwise.
 
+## 1.1.1 (2026-12-26)
+
+- Fixes a fresh Linux install, which failed in Setup's Download with "Hash mismatch for
+  `torchaudio==2.11.1+cu132`": PyTorch replaced that wheel on its download server, so the
+  checksum in our runtime lockfile no longer matched (#12). Same package versions as 1.1.0.
+  Existing installs are not affected and need no update.
+- If a package changes on its server again, Setup now says so in plain words instead of uv's
+  error, and a daily check warns the maintainers.
+
 ## 1.1.0 (2026-12-10)
 
 - **Memory** setting (GPU Memory column) for NVIDIA cards with less memory: `Auto` (default),
