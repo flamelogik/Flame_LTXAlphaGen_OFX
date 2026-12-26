@@ -94,6 +94,7 @@ only, BSD, `VENDORED.txt`). Plugin id `com.janklier.ltx.alphagen`, version from 
   **Branch previews (user, 2026-12-05):** `.github/workflows/preview.yml`, run by hand on a branch,
   publishes a Linux-only rolling pre-release `preview-<name>` (ctest + fast tier, no hardware test,
   never Latest, invisible to `promote`) so people can try an unreleased change (`CONTRIBUTING.md`).
+  **Lock check (user, 2026-12-26, #12):** `lock-check.yml` daily compares the runtime lockfile's hashes with the package servers and opens an issue on a mismatch (`helper/CLAUDE.md`).
 - **69.** CLAUDE.md split per module (user: keep each under ~250 lines, 2026-10-14; not a to-do
   below that); no hidden
   documentation files (no `.claude/rules/`).

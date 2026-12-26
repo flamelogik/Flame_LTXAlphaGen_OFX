@@ -61,6 +61,25 @@ class SetupError(Exception):
     pass
 
 
+class LockMismatch(SetupError):
+    """A locked package no longer matches its checksum on the download server (#12): retrying can't
+    help; only a release with a refreshed lockfile can."""
+
+
+RELEASES_URL = "https://github.com/flamelogik/Flame_LTXAlphaGen_OFX/releases"
+
+
+def lock_mismatch_message(tail: list[str]) -> str:
+    """Plain words for uv's "Hash mismatch" failure, or "" if the output shows none."""
+    if not any("hash mismatch" in t.lower() for t in tail):
+        return ""
+    pkg = next((t.strip()[len("error: Failed to download"):].strip(" `") for t in tail
+                if t.strip().startswith("error: Failed to download")), "a package")
+    return (f"A Python package changed on its download server ({pkg}), so it no longer matches the "
+            f"tested versions this plugin installs. Retrying will not help: install the newest release "
+            f"({RELEASES_URL}), or report it under Issues there.")
+
+
 class Progress:
     """The setup progress window: text + percentage; cancel detection."""
 
@@ -213,6 +232,8 @@ def run(cmd: list[str], env: dict, label: str, prog: Progress, frac: float, cwd:
     for attempt in range(retries + 1):
         try:
             return _run_once(cmd, env, label, prog, frac, cwd, watch)
+        except LockMismatch:
+            raise
         except SetupError as exc:
             if attempt == retries:
                 raise
@@ -274,6 +295,9 @@ def _run_once(cmd: list[str], env: dict, label: str, prog: Progress, frac: float
         errs = [t.strip() for t in tail if t.strip().startswith("error:")]
         causes = [t.strip() for t in tail if t.strip().startswith("cause:")]
         why = " ".join(errs[:1] + causes[-1:]) or (tail[-1] if tail else "")
+        plain = lock_mismatch_message(tail)
+        if plain:
+            raise LockMismatch(plain)
         raise SetupError(f"{label} failed (exit {proc.returncode}): {why}")
 
 
