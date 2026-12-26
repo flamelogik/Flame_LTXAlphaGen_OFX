@@ -11,7 +11,9 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   colour ocio_config seed] seconds simulate precision vram flame_pid title`, plus `merge`
   ("smooth"|"flow"), `full_width full_height`, `roi` [x,y,w,h] (with an ROI, `width/height` = crop),
   `reverse` / `first_frame` (84/85, only when set): `frame_number` maps a staged frame to the number the user
-  sees (progress line, empty-chunk warning); the merge itself is unaware of the order.
+  sees (progress line, empty-chunk warning); the merge itself is unaware of the order. Follow Subject (87): `roi_path`
+  [[x,y] per staged frame] (each matte pasted back at its own crop; `roi` = size + the first origin),
+  `frame_numbers` (skipped frames break `first_frame`'s count), `empty_retry` {overlap} (below).
 - CLI mode (decision 83, `cli/CLAUDE.md`): `job.py --events` prints `ltxag stage/step/vram/chunk_done/progress`
   lines and turns SIGTERM/SIGINT into Cancel; with `LTXAG_STATE_DIR` set, the log goes to `<state>/logs/`, the config
   comes only from `LTXAG_CONFIG` and no refresh marker is written. `cli_export.py` writes matte/png16/exr.
@@ -167,7 +169,14 @@ file gets `empty_chunks` [[chunk number, first, last]] and a plain ASCII `warnin
 both absent otherwise, so old readers see the same file). The job still counts as done and its mattes are cached.
 Plugin: Status "Done: N frames, 1 empty chunk", the warning in the node's footer on frames of that run (render
 reads `jobs/<run>.json`, then keeps it); CLI: record `empty_chunks`, the warning on stderr. Tip names Reverse (or
-Reverse off), a shorter Chunk Size and a tighter ROI. Not done (OPEN): Auto shortening chunks after an empty one.
+Reverse off), a shorter Chunk Size and a tighter ROI.
+
+**87. Retry at half length** (PROPOSED; Follow only, manifest `empty_retry`; config `follow_retry=0` = off): an
+empty chunk's frames wait; after the last chunk it runs again as two halves (`split_chunk`: 8n+1 model frames,
+overlap >= base/hold, min 2; too short = plain 86), joined as Smooth (`join_halves`); not empty = they replace it.
+Status `retried_chunks` [[n, first, last, found]], footer "...; retried at half length: found|still empty". The
+resident worker is kept for it (first request unload false, the retry or an empty request unloads), so the model
+loads once. Planned in job.py, so plugin and CLI retry alike. Test hook `$LTXAG_DUMMY_EMPTY_OVER`.
 
 ## Merge (decision 62, Flow Warp)
 

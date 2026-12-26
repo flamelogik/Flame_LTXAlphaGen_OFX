@@ -7,8 +7,8 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 - `src/plugin.cpp`: the effect (params, layout, gate, preflight dialogs, Process, render, defaults,
   Collect Logs, job and setup watchers). `run_plan.*` (decision 83): the planning, preflight checks, ROI,
   staging rows and manifest, shared with the `ltxag-run` CLI (`cli/`). `chunk_plan.*`: planner, crossfade weights, Chunk Size
-  table, Auto hold plan (75). `motion.*`: motion per staged frame (75, pure). `roi.*`: ROI scan
-  and box math (pure). `cache.*`: keys, reads (mtime refresh), pending
+  table, Auto hold plan (75). `motion.*`: motion per staged frame (75, pure). `roi.*`: ROI scan,
+  box math and the Follow path (pure; `ROI.md`). `cache.*`: keys, reads (mtime refresh), pending
   markers, purges, age+LRU sweep, stale staging sweep.
 - `src/transport.*`: staged frame files, written with `write()`, never mmap (no SIGBUS in Flame).
 - `src/process.*`: `posix_spawn` in its own process group with a cleaned env (strips `PYTHON*`,
@@ -45,7 +45,7 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   Alpha Gen (Input Colour, Process, Status, Show Marker: 5 rows) | GPU Memory (Memory, Precision,
   Unload GPU: 5; Memory defined first) | Chunking (Chunk Size, Merge: 4) | Frames (group `grpMotion`, labelled "Frames" since 85: Frame
   Hold, Reverse, Range In, Range Out: 5) |
-  ROI (Alpha) (4) | Cache (5). So the Setup page's groups overflow to tab 2, which Flame names
+  ROI (Alpha) (5 with Follow Subject, 87) | Cache (5). So the Setup page's groups overflow to tab 2, which Flame names
   "Setup" after the 2nd OFX page: Advanced (VRAM Reserve, Save Default, the Version label
   "x.y.z (git hash)", so a Flame test shows which build is loaded: 3 rows) | Licence | Models |
   Support. Group ids `grpGpu` and `grpAdvanced` are new (`grpPerf` is gone, `grpMotion` kept);
@@ -180,28 +180,8 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 - **62.** Merge: **Smooth** (default) = crossfade weights shaped by smoothstep
   (`frameContributions(..., smooth)`), computed here; **Flow Warp** is done by job.py
   (`worker/CLAUDE.md`). Not in the cache key.
-- **63.** **ROI = the picture's own alpha** (user 2026-10-12; `roi.*`, `computeRoi`). A second
-  clip "ROI Matte" needed the General context (Flame then picked Filter, or every node had to be
-  re-created) and confused users, so: **no ROI input, Filter context only.** Behaviour:
-  - auto-detected at Process: an alpha that is opaque in every frame (nothing < 0.99, or RGB) = no
-    ROI; else the alpha is the matte. Empty matte (nothing above 0.05) = an error. An unrelated
-    varying alpha would be cropped: the `ROI` field ("Crop WxH" / "None (alpha opaque)") and the
-    log show it;
-  - box = **union over all frames** of pixels > 0.05, grown by **ROI Margin** (default 64, min 32),
-    to **≥ 512 px per side** (enlarged around the centre, no resampling), rounded up to **×32**,
-    slid inside the image;
-  - cropped while staging (model, estimate and staging all see the crop); manifest `width/height`
-    = crop, plus `full_width/full_height`, `roi`; job.py pastes each matte into a black full frame;
-  - **Black Out Outside ROI** (default off): staged source × its alpha in the source colour space;
-    no dilation (dilate upstream). Whether the model likes it: UNVERIFIED (A/B pending);
-  - **Multiply Result by ROI** (default off): result × source alpha **at render time**
-    (`applyRoiLimit`), toggles without reprocessing;
-  - cache key `|roi=x,y,w,h,k<mask>` from the hidden `roiState` written at Process (active, box,
-    mask, settings `m<margin>k<mask>`); no ROI = the old key. Settings changed since, or nothing
-    processed and the alpha is a matte: `|roi=unprocessed` (NOT PROCESSED). Changed alpha
-    *content* isn't detected: press Process again (README);
-  - Flame may not show param hints, so labels say what they do. UNVERIFIED: that a matte on the
-    node's matte socket arrives in the source alpha.
+- **ROI** (63 the alpha as ROI, Black Out, Multiply Result by ROI, the key; 87 Follow Subject): moved to
+  `ofx/ROI.md`.
 - **Limits:** Process stages and reprocesses the **whole clip** or its Range In / Out (85) (~12.5 MB per HD
   frame staged).
 

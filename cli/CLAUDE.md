@@ -71,6 +71,11 @@ manifest and staging rows with the old inline code):
 - `--reverse` (decision 84): pass 2 reads the LTXA frames last to first (`stagedOffset`), the manifest gets the
   keys in staged order plus `reverse` and `first_frame` (= `--first`, for job.py's frame numbers); outputs keep
   their plate numbers; the record's `chunks` are in the model's order; `settings.direction` forward|reverse.
+- `--roi-follow` (decision 87, needs `--roi alpha` and RGBA): the plugin's Follow Subject (`followPath`,
+  `stagedFrames`, `planSegments`, the manifest's `roi_path` / `frame_numbers` / `empty_retry`; config
+  `follow_retry=0` turns the retry off). Record: `settings.roi_follow`, `roi` = {follow, w, h, path [[x,y] or
+  null per frame]}, `skipped_frames` (plate numbers, exported black), `retried_chunks` [[n, first, last, found]];
+  the plan line says `roi=follow:WxH`. A/B against a reference: `tools/follow_ab.py`.
 - No `--range` (decision 85 is the plugin's Range In / Out): the runner writes only the frames it wants into
   the LTXA file, which is the same and keeps the contract small.
 
@@ -107,6 +112,7 @@ manifest and staging rows with the old inline code):
   resolved), plan, chunks [[start,len,hold]], roi, chunk_seconds, total_seconds, empty_frames, plate_first,
   plate_last, input_sha256, outputs, gpu {name, driver, vram_total_gb, vram_peak_gb, torch_peak_reserved_gb},
   empty_chunks [[chunk number, first, last plate frame]] (86; [] = none; stderr also gets job.py's warning),
+  retried_chunks, skipped_frames (87; [] = none),
   state done|failed|cancelled|refused, message, exit_code.
 - `--estimate`: exactly `{plan, need_gb, available_gb, fits, ram_need_gb}`; no state written, no model.
   With Auto hold `plan.chunks` is null (planned from motion while staging).
@@ -118,7 +124,9 @@ manifest and staging rows with the old inline code):
 - ctest `run_plan` (`cli/tests/test_run_plan.cpp`): manifest and staging rows equal the plugin's former
   inline code; `--estimate` equals the shared code's plan for 9 memory/size cases (fixed GPU/RAM numbers).
 - ctest `cli` (`cli/tests/test_cli.py`, WORKER_TEST_PYTHON): help/version, usage errors, bad input,
-  estimate keys, `--reverse` (84), an empty chunk (86), dummy end to end (matte = the dummy's luminance, ROI, sha256, record), png16/exr + `--limit`,
+  estimate keys, `--reverse` (84), an empty chunk (86), `--roi-follow` (87: the matte where the disc is in every
+  frame, skipped frames, Black Out; the retry on the fake server, one server for both requests), `follow_ab.py
+  --dummy`, dummy end to end (matte = the dummy's luminance, ROI, sha256, record), png16/exr + `--limit`,
   overwrite refusal, memory refusal, worker failure, HOME missing / unreadable / stays empty, SIGTERM with the
   dummy and with a fake resident server (`cli/tests/fake_server.py`, `$LTXAG_TEST_WORKER`): exit 143,
   nothing survives, no outputs.

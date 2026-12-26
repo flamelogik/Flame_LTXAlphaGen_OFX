@@ -327,6 +327,16 @@ try a shorter Chunk Size, a tighter ROI, or Reverse.` Shorter chunks often find 
 **Range In / Out** keeps the ROI tight on part of the shot; **Reverse** starts where the subject
 is clear.
 
+**Panning shots.** When the subject moves across the frame, the ROI box over the whole shot gets
+large and the subject small inside it, and long chunks may come back empty. Turn on **Follow
+Subject** (ROI column): the crop then moves with the alpha matte, so the model always sees the
+subject at the same size. Frames whose alpha is empty are skipped and get a black matte, Chunk Size
+Auto uses 33-frame chunks, and a chunk that still comes back empty is tried once more in two halves;
+the footer says whether that found the subject. Where the subject leaves the frame, the crop stops
+at the edge and the matte usually fades as the subject exits: end **Range Out** before the exit, or
+use **Reverse** so the model starts where the subject is clearest. A subject that is hard to see
+for most of the shot is a weak case for Alpha Gen; a roto tool may do better there.
+
 **Before a job starts**, the plugin checks that the clip fits: GPU memory, and with Balanced or
 Low Memory also the computer's RAM (see [Memory](#memory)). If the GPU may be too small, it asks
 once whether to start anyway; the estimate errs on the safe side, so Yes often works. If the GPU
@@ -545,7 +555,7 @@ no ROI and the whole frame is processed. If the alpha is a matte, the plugin tak
 box over the **whole clip** (or its Range In / Out), adds a margin, and shows the model only that crop. The result is
 placed back into a black full-size frame, so the output always matches the source. Besides
 steering the model, a small crop needs far less GPU memory and time. The first field of the
-column shows what the last Process did (`Crop 800x1056` or `None (alpha opaque)`).
+column shows what the last Process did (`Crop 800x1056`, `Follow 768x512` or `None (alpha opaque)`).
 
 - **ROI Margin (px)**: pixels of context around the matte's box (default 64, at least 32), so the
   model can find fine edges the matte missed. The crop is also at least 512 pixels per side, and
@@ -554,9 +564,15 @@ column shows what the last Process did (`Crop 800x1056` or `None (alpha opaque)`
   the model sees it. A stronger cue than the crop alone; dilate the matte upstream if it is tight.
 - **Multiply Result by ROI** (off by default): multiply the result by the alpha matte. Applied
   when viewing, so you can toggle it without reprocessing.
+- **Follow Subject** (off by default): instead of one box over the whole clip, a crop that moves
+  with the alpha from frame to frame (smoothly, sized for the frame where the matte is largest).
+  At the image edge it stops, and the subject drifts to the side. Frames with an empty alpha are
+  not processed and get a black matte (the field shows `Follow 768x512, 31 empty`). Chunk Size
+  Auto uses Quarter (33 frames), and an empty chunk is retried once at half length. See "Panning
+  shots" under [Using it](#using-it).
 
-The alpha is read when you press **Process**. If you change the matte, ROI Margin or Black Out
-Outside ROI, press Process again (the marker shows until then). Mattes made with an ROI are cached
+The alpha is read when you press **Process**. If you change the matte, ROI Margin, Black Out
+Outside ROI or Follow Subject, press Process again (the marker shows until then). Mattes made with an ROI are cached
 separately from those without.
 
 ### Cache
@@ -634,7 +650,7 @@ colour conversion (Input Colour Auto); bf16 and fp8; the Memory setting for 8 to
 resident model with Unload GPU; a clip-size-aware memory check; a progress window with time left; automatic viewer refresh; the disk matte cache;
 chunking for long clips with selectable chunk size (including Auto for smaller GPUs) and merge
 mode (Smooth or optical-flow Flow Warp); Frame Hold for fast motion; a region of interest taken
-from the picture's alpha; logging and Collect Logs.
+from the picture's alpha, fixed or following the subject; logging and Collect Logs.
 
 ### On the roadmap
 

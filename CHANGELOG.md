@@ -18,6 +18,12 @@ and cached mattes are kept unless a release says otherwise.
   hidden or departing subject), the job still finishes, but the Status says so
   (`Done: 160 frames, 1 empty chunk`) and the node's footer names the chunk and its frames, with
   what to try.
+- **Follow Subject** (ROI column, issue #11): for subjects that move across the frame. The crop moves
+  with the alpha matte instead of covering it over the whole clip, so the model sees the subject large.
+  Frames with an empty alpha are skipped and get a black matte. In this mode Chunk Size Auto uses
+  33-frame chunks, and a chunk that comes back empty is retried once at half length; the footer says
+  `Chunk 2 (frames 1037-1069) came back empty; retried at half length: found` (or `still empty`).
+  Off by default: existing nodes are unchanged. `ltxag-run --roi-follow` does the same.
 - The column that held Frame Hold is now called **Frames**.
 - **`ltxag-run`**, a command line in the bundle (`Contents/Resources/bin/ltxag-run`) that makes the
   same mattes as Process from a frame file, without Flame: for pipeline tools on Linux GPU machines.
