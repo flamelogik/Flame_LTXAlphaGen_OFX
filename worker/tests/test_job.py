@@ -143,11 +143,12 @@ class JobTest(unittest.TestCase):
             rc, keys, status = self.run_job(root, crop, [[0, 6]], [[[0, 1.0]]] * 6, full_width=12, full_height=9,
                                             roi=[0, 0, 5, 4], roi_path=path, frame_numbers=[2, 3, 4, 8, 9, 10])
             self.assertEqual((rc, status["state"]), (0, "done"), status)
-            want = luma(crop)
+            job, want = self.job_module(), luma(crop)
             for i, k in enumerate(keys):
                 x, y = path[i]
                 got = self.read_matte(root, k, 9, 12)
-                np.testing.assert_allclose(got[y:y + 4, x:x + 5], want[i], atol=2e-3)
+                np.testing.assert_allclose(got[y:y + 4, x:x + 5],
+                                           job.clear_crop_edge(want[i], x, y, 12, 9), atol=2e-3)
                 got[y:y + 4, x:x + 5] = 0
                 self.assertEqual(float(got.max()), 0.0, f"outside frame {i}'s crop must be black")
         crop[3:] = 0
@@ -156,6 +157,39 @@ class JobTest(unittest.TestCase):
                                             full_width=12, full_height=9, roi=[0, 0, 5, 4], roi_path=path,
                                             frame_numbers=[2, 3, 4, 8, 9, 10])
             self.assertEqual(status["empty_chunks"], [[2, 8, 10]])
+
+    def test_clear_crop_edge(self):
+        # Decision 87: the model's faint glow along inner crop edges (measured up to 0.047, fading over ~64 px)
+        # must not show as a rectangle after paste-back; the subject, frame edges and the crop interior stay.
+        job = self.job_module()
+        h, w, fw, fh = 300, 200, 1000, 800
+        d = np.minimum.reduce(np.meshgrid(np.arange(w), np.arange(h))
+                              + np.meshgrid(np.arange(w)[::-1], np.arange(h)[::-1]))
+        glow = (0.047 * np.clip(1 - d / 64.0, 0, 1)).astype(np.float32)  # the measured profile
+        matte = glow.copy()
+        matte[100:200, 0:40] = 0.9  # a subject drifted against the crop's left edge
+        matte[120:140, 90:110] = 0.03  # a faint real value deep inside the crop
+        out = job.clear_crop_edge(matte, 300, 200, fw, fh)
+        self.assertEqual(out.dtype, matte.dtype)
+        np.testing.assert_array_equal(out[100:200, 0:40], matte[100:200, 0:40])  # subject untouched
+        np.testing.assert_array_equal(out[120:140, 90:110], matte[120:140, 90:110])  # > 64 px in: untouched
+        band = np.ones((h, w), bool)
+        band[100:200, 0:40] = band[120:140, 90:110] = False
+        self.assertLess(float(out[band & (d < 4)].max()), 0.005, "the step at the crop border must be gone")
+        self.assertLess(float(out[band].max()), 0.015, "no glow band left")
+        # Edges on the frame edge are not inner edges: a crop at the frame's corner keeps its left/top glow,
+        # a crop covering the whole frame is unchanged.
+        corner = job.clear_crop_edge(glow, 0, 0, fw, fh)
+        np.testing.assert_array_equal(corner[100:200, 0], glow[100:200, 0])
+        np.testing.assert_array_equal(corner[0, 64:136], glow[0, 64:136])
+        self.assertLess(float(corner[100:200, w - 1].max()), 0.005)
+        np.testing.assert_array_equal(job.clear_crop_edge(glow, 0, 0, w, h), glow)
+        # No jumps: at any distance the output rises with the input and never exceeds it.
+        v = np.linspace(0, 1, 2001, dtype=np.float32)[None, :].repeat(3, 0)
+        line = job.clear_crop_edge(np.ascontiguousarray(v.T), 5, 0, 1000, 2001)  # column 0 = an inner edge
+        self.assertTrue(np.all(np.diff(line[:, 0]) >= 0))
+        self.assertTrue(np.all(line <= v.T + 1e-7))
+        np.testing.assert_array_equal(line[v[0] >= 0.1, 0], v[0][v[0] >= 0.1])
 
     def test_split_and_join(self):
         job = self.job_module()

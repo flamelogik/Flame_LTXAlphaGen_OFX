@@ -6,14 +6,20 @@ Generate an alpha matte from an RGB clip, directly in Flame, using Lightricks'
 **LTX-2.5 Alpha Gen** IC-LoRA. It runs locally on your own GPU: NVIDIA on Linux, or Apple
 Silicon on macOS. There is no cloud service and no ComfyUI.
 
-> **Status: v1.1.** The plugin works in Flame and has produced good mattes on real footage.
+> **Status: v1.2.** The plugin works in Flame and has produced good mattes on real footage.
 > Setup is guided, and the viewer refreshes by itself when a job finishes. It runs on Linux with
 > NVIDIA GPUs and on macOS with Apple Silicon (much slower; see [macOS](#macos-apple-silicon)).
-> New in 1.1: the **Memory** setting, so NVIDIA cards with 8 to 32 GB can run it too, given
-> plenty of system RAM (see [Memory](#memory)). Earlier: **Input Colour Auto** (1.0), **Frame
-> Hold** for fast motion (0.2.1, see [Frames](#frames)), `MATTE MISSING` instead of a silent
-> pass-through (0.2), and the fp16 model copy for M1-family Macs (0.1.5).
-> See [Status and roadmap](#status-and-roadmap) for what is not built yet.
+>
+> **New in 1.2: run it from the command line.** `ltxag-run` ships inside the plugin bundle and
+> makes the same mattes as the node's Process, without Flame: for render farms, pipeline scripts
+> and automation (see [Command line](#command-line-ltxag-run)). Also new: **Follow Subject** for
+> panning shots, **Range In / Out** to process part of a clip, **Reverse**, and a warning when a
+> chunk comes back empty (see [Frames](#frames) and [ROI](#roi-alpha)). **Show Marker** is now off
+> by default.
+>
+> Earlier: the **Memory** setting for 8 to 32 GB NVIDIA cards (1.1, see [Memory](#memory)),
+> **Input Colour Auto** (1.0), **Frame Hold** for fast motion (0.2.1). See
+> [Status and roadmap](#status-and-roadmap) for what is not built yet.
 
 ## How long does it take?
 
@@ -315,8 +321,10 @@ repo's terms you still need to accept.
    **Cancel** stops the job and frees the GPU.
 5. When the job finishes, the viewer steps one frame and back to refresh, and shows the matte.
 
-While a job runs, the frames show `PROCESSING`. You can keep working in Flame, but avoid other
-GPU-heavy work while processing. One job runs at a time: while one runs, Process on any node
+While a job runs, its frames have no matte yet (with Show Marker on, they say `PROCESSING`).
+Flame cannot keep or write them: a render or Write File started during the job stops with "Plugin
+rendering failed". Start it once the job has finished. You can keep working in Flame, but avoid
+other GPU-heavy work while processing. One job runs at a time: while one runs, Process on any node
 says so and does nothing; press it again when the job has finished or been cancelled.
 
 **Empty chunks.** Sometimes the model finds nothing in a chunk and returns a black matte for all
@@ -342,6 +350,64 @@ Low Memory also the computer's RAM (see [Memory](#memory)). If the GPU may be to
 once whether to start anyway; the estimate errs on the safe side, so Yes often works. If the GPU
 really runs out, the job stops with an out-of-memory error and Flame keeps running. If there is
 not enough free RAM, it does not start at all and says what it needs.
+
+## Command line (ltxag-run)
+
+`ltxag-run` makes the same mattes as the node's Process for the same settings, without Flame:
+on a render node, from a pipeline script or under an automation tool. It is not a separate port.
+It is built from the plugin's own planning code and runs the same worker, so chunking, the ROI,
+Follow Subject, Frame Hold, Merge and the memory check behave exactly as in the node.
+
+It ships inside the plugin bundle and uses the runtime and models that Setup installed:
+
+```
+/usr/OFX/Plugins/LTXAlphaGen.ofx.bundle/Contents/Resources/bin/ltxag-run
+```
+
+**Linux only.** The command line is meant for pipeline and render machines, which are mostly
+Linux, so the macOS package does not include it. The code is largely portable, but a Mac version
+needs its own testing (Apple Silicon memory planning, cancelling a running job). It can be added
+if there is enough interest: please say so in an issue.
+
+The machine needs the plugin installed and Setup run once (or the same runtime and model folders
+reachable), but Flame need not run there. Input Colour Auto uses Flame's ACES
+2.0 OCIO config when Flame is installed; elsewhere pass `--ocio-config` (or set `$OCIO`), or use
+`--colour bypass`.
+
+**Input.** One `.ltxa` file: a short header (`LTXA`, version 1, width, height, frame count,
+channels), then the frames as float16, rows top-down. Three channels = RGB; four = RGBA, where
+the alpha is the ROI source, like the node's Matte input. The exact layout is in `ltxag-run --help`.
+
+**A run:**
+
+```
+ltxag-run --state-dir /tmp/ltxag-state \
+          --config ~/.config/ltx-alphagen/config.conf \
+          --in shot.ltxa --first 1001 \
+          --out mattes/ --name shot_matte --format exr \
+          --roi alpha --roi-follow
+```
+
+- Settings have the same names and defaults as a new node: `--colour`, `--precision`, `--memory`,
+  `--chunk`, `--merge`, `--hold`, `--reverse`, `--roi alpha|X,Y,W,H|none`, `--roi-margin`,
+  `--roi-follow`, `--black-out`, `--limit`, `--seed`.
+- Output: one file per frame, numbered by plate frame (`--first`), as `exr` (half float, channel
+  `A`), `png16` or `matte` (the cache's own format).
+- `--state-dir` holds the run's logs, staging, temporary cache and its own worker. Nothing is
+  read or written in your home folder, so a pipeline user can run someone else's install. Every
+  path comes from the flags or from `--config` (the plugin's own `config.conf`).
+- Progress goes to stdout as `ltxag ...` lines. The last line is a JSON record of the run:
+  settings, chunks, timings, GPU memory, empty chunks and skipped frames (also written to
+  `--result FILE`).
+- Where the node would ask a Yes/No question (memory tight, a slower mode), the command line
+  refuses instead and says why (exit code 3). It never changes a setting that changes the matte.
+- Exit codes: 0 done, 1 failed, 2 bad input or setup, 3 refused, 4 output exists (use
+  `--overwrite`), 143 cancelled. SIGTERM or Ctrl-C cancels cleanly: the worker stops, the GPU is
+  freed, and no partial output is left behind.
+- `--estimate --width W --height H --frames N` prints the plan and whether it fits, without
+  loading the model. `--dummy` runs a stand-in worker without a GPU, for testing a pipeline.
+
+The full option list is in `ltxag-run --help`.
 
 ## Memory
 
@@ -480,11 +546,13 @@ each node.
 - **Process**: generate mattes for the whole clip in the background. It always processes the
   whole clip connected to the node, or its Range In / Out (see [Frames](#frames)).
 - **Status**: the state of this node's last job (processing, done, failed, cancelled).
-- **Show Marker**: on frames without a matte, the matte output shows faint diagonal stripes with
-  a caption: `NOT PROCESSED`, `PROCESSING`, `FAILED`, `CANCELLED`, `SETUP REQUIRED`,
-  `NOT CONNECTED` or `NOT SUPPORTED`. Off: such frames are plain black. Frames with a matte are
-  not affected. The image output shows the plain source on such frames, except
-  `SETUP REQUIRED`, which shows on the image output as well.
+- **Show Marker** (off by default): on frames without a matte, the matte output shows faint
+  diagonal stripes with a caption: `NOT PROCESSED`, `PROCESSING`, `MATTE MISSING`, `FAILED`,
+  `CANCELLED`, `NOT CONNECTED` or `NOT SUPPORTED`. Off: such frames are plain black and the
+  footer says why. Either way, a frame that is still processing, or whose matte is missing,
+  fails the render, so it is never written or kept as if it were a result. Frames with a matte
+  are not affected. `SETUP REQUIRED` always shows, on both outputs; with the marker on,
+  `MATTE MISSING`, `FAILED` and `CANCELLED` show on the image output too.
 
 ### GPU Memory
 
@@ -650,7 +718,8 @@ colour conversion (Input Colour Auto); bf16 and fp8; the Memory setting for 8 to
 resident model with Unload GPU; a clip-size-aware memory check; a progress window with time left; automatic viewer refresh; the disk matte cache;
 chunking for long clips with selectable chunk size (including Auto for smaller GPUs) and merge
 mode (Smooth or optical-flow Flow Warp); Frame Hold for fast motion; a region of interest taken
-from the picture's alpha, fixed or following the subject; logging and Collect Logs.
+from the picture's alpha, fixed or following the subject; Range In / Out and Reverse; logging
+and Collect Logs; the `ltxag-run` command line for pipelines (Linux).
 
 ### On the roadmap
 

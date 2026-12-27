@@ -383,6 +383,8 @@ class CliTest(unittest.TestCase):
         xs = [p[0] for p in roi["path"][5:]]
         self.assertEqual(xs, sorted(xs))  # the crop follows the pan
         self.assertEqual((xs[0], xs[-1]), (0, 1280 - 512))  # clamped at both edges: the disc drifts there
+        import job  # the bundle's worker/ (sys.path above)
+
         luma = frames[..., :3].astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32)
         for f in range(60):
             got = read_matte(os.path.join(self.out, f"m.{1001 + f:04d}.matte"))
@@ -391,7 +393,8 @@ class CliTest(unittest.TestCase):
                 continue
             x, y = roi["path"][f]
             want = np.zeros_like(got)
-            want[y:y + 512, x:x + 512] = luma[f, y:y + 512, x:x + 512].astype(np.float16)
+            crop = luma[f, y:y + 512, x:x + 512].astype(np.float16).astype(np.float32)
+            want[y:y + 512, x:x + 512] = job.clear_crop_edge(crop, x, y, 1280, 540)  # decision 87: edge glow
             np.testing.assert_allclose(got, want, atol=1e-3, err_msg=f"frame {f}")
             ys, xs_ = np.nonzero(got > 0.8)  # the disc in the matte, where the disc is in the picture
             self.assertLess(abs(xs_.mean() - centres[f][0]), 1.0, f"frame {f}")

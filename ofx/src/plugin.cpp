@@ -598,6 +598,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
     bool note = false;         // the message is a note, not a warning (outside the range, 85)
     bool runWarningApplies = false;  // a matte of the node's current run: its job's warning shows (86)
     bool failRender = false;   // processed, but no matte: loud marker, then fail the render
+    // Decision 88: a frame still processing fails too, so Flame keeps no PROCESSING frame in its own cache
+    // (a write right after the job, with no scrub, took it from there, 2026-12-11). Drawn as before.
+    bool failProcessing = false;
     const OfxRectI db = out->getBounds();
     OfxRectI sb = db;
     std::unique_ptr<OFX::Image> src;
@@ -689,10 +692,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
         } else if (!key.empty() && isPending(cacheRoot(), key)) {
           message = "Processing: this frame is not ready yet.";
           caption = "PROCESSING";
+          failProcessing = true;
         } else if (idx && (frame < 0 || frame >= idx->count())) {
-          // Decision 85: the range (or the clip) grew since Process; this frame was never processed.
+          // Decision 85: the range (or the clip) grew since Process; this frame was never processed. Fails
+          // the render like 71 (user, 2026-12-26): a marker frame must not be written or cached as a result.
           message = "Not processed: this frame was outside the frames of the last Process. Press Process.";
           caption = "NOT PROCESSED";
+          failRender = true;
         } else if (!processedBefore()) {
           message = "Not processed: press Process.";
           caption = "NOT PROCESSED";
@@ -724,14 +730,17 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
     const int w = sb.x2 - sb.x1, h = sb.y2 - sb.y1;  // source frame size (the matte's size)
     const bool realMatte = !matte.empty();  // before drawMarker() fills it with the marker
+    // Decision 89: Show Marker (off by default) draws every caption except SETUP REQUIRED, which is always
+    // drawn (59). Off, a frame without a matte is plain black and its image output the plain source; a
+    // failing frame (71, 85, 88) still fails the render and keeps its footer.
+    bool marker = false;
+    showMarker_->getValue(marker);
     if (passThrough) {
       matte.assign(size_t(w) * h, 1.0f);
     } else if (matte.empty()) {
-      bool marker = true;
-      showMarker_->getValue(marker);
-      if (marker || failRender) drawMarker(matte, w, h, caption);
+      if (marker || setupRequired) drawMarker(matte, w, h, caption);
     }
-    const bool loud = setupRequired || failRender;  // the marker on the image output too
+    const bool loud = setupRequired || (failRender && marker);  // the marker on the image output too
     // Flame always gives an RGBA output and shows it as an image output plus a matte output
     // (decision 43 attempt failed). Decision 48: the alpha (Flame's matte output) carries the
     // matte or marker. Decision 58: the image is the source with the matte overlaid in magenta
@@ -792,8 +801,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     } catch (const std::exception& e) {
       LOGW("render: persistent message FAILED: %s", e.what());
     }
-    if (failRender) {  // after filling the output, in case the host shows it anyway
-      LOGD("render t=%g: %s, failing the render (decision 71)", args.time, caption.c_str());
+    if (failRender || failProcessing) {  // after filling the output, in case the host shows it anyway
+      LOGD("render t=%g: %s, failing the render (decision %d)", args.time, caption.c_str(), failRender ? 71 : 88);
       OFX::throwSuiteStatusException(kOfxStatFailed);
     }
   }
@@ -2186,10 +2195,10 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
           gMain);
     place(*label(kPStatus, "Status", "Not processed"), gMain);
     auto* marker = labelled(desc.defineBooleanParam(kPShowMarker), "Show Marker",
-                            "Draw a faint marker (PROCESSING, NOT CONNECTED) on frames without a "
-                            "matte. Off: such frames are plain black. A missing matte on a "
-                            "processed node always shows MATTE MISSING.");
-    marker->setDefault(true);
+                            "Draw a marker (PROCESSING, MATTE MISSING, NOT PROCESSED, ...) on frames "
+                            "without a matte. Off: such frames are plain black; the footer still says "
+                            "why, and a missing matte still fails the render. SETUP REQUIRED is always shown.");
+    marker->setDefault(false);
     place(*marker, gMain);
 
     // --- GPU Memory (5 rows: 2 + 2 + 1; decision 82) ---

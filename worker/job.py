@@ -228,6 +228,32 @@ def empty_warning(empty: list, reverse: bool) -> str:
             f"a tighter ROI, or {'Reverse off' if reverse else 'Reverse'}.")
 
 
+EDGE_BAND = 64      # decision 87: px from an inner crop edge where the model's edge glow is removed
+EDGE_FLOOR = 0.05   # below this, near an inner crop edge: removed (measured glow <= 0.047, real model 2026-12-26)
+EDGE_KNEE = 0.1     # from EDGE_FLOOR to here ramps back to the full value; at or above: untouched
+
+
+def clear_crop_edge(matte: np.ndarray, x: int, y: int, full_w: int, full_h: int) -> np.ndarray:
+    """Decision 87: the model gives a faint glow (up to ~0.05) along the edges of the crop it saw, fading out
+    over ~64 px; pasted into a black frame it shows as a rectangle following the subject. Near each crop edge
+    that lies inside the frame (a frame edge has no step), values below EDGE_FLOOR fade to 0, with a knee up to
+    EDGE_KNEE so nothing jumps; the effect fades out over EDGE_BAND px. A subject at the crop edge (Follow lets
+    it drift there) is far above the knee and stays as it is."""
+    h, w = matte.shape
+    inf = np.full(1, np.inf, np.float32)
+    dx = np.minimum(np.arange(w, dtype=np.float32) if x > 0 else inf,
+                    np.arange(w - 1, -1, -1, dtype=np.float32) if x + w < full_w else inf)
+    dy = np.minimum(np.arange(h, dtype=np.float32) if y > 0 else inf,
+                    np.arange(h - 1, -1, -1, dtype=np.float32) if y + h < full_h else inf)
+    d = np.minimum(dy[:, None], dx[None, :])
+    if not np.isfinite(d).any():
+        return matte
+    t = np.clip(1.0 - d / EDGE_BAND, 0.0, 1.0)
+    near = t * t * (3.0 - 2.0 * t)  # 1 at the edge, 0 from EDGE_BAND on
+    keep = np.clip((matte - EDGE_FLOOR) / (EDGE_KNEE - EDGE_FLOOR), 0.0, 1.0)
+    return (matte * (1.0 - near * (1.0 - keep))).astype(matte.dtype)
+
+
 def split_chunk(start: int, length: int, hold: int, overlap: int):
     """Decision 87: an empty chunk again as two half-length chunks, or None if it is too short to split. The
     halves overlap by at least the chunk's overlap (the Chunk Size's base overlap / hold, at least 2: as the
@@ -715,6 +741,8 @@ def main() -> int:
             matte = sum(w * results[c][f - chunks[c][0]].astype(np.float32) for c, w in parts)
         if roi:
             x, y = m["roi_path"][f] if m.get("roi_path") else roi[:2]  # decision 87: this frame's own crop
+            if m.get("roi_path"):
+                matte = clear_crop_edge(matte, x, y, m["full_width"], m["full_height"])
             full = np.zeros((m["full_height"], m["full_width"]), np.float32)
             full[y:y + roi[3], x:x + roi[2]] = matte
             matte = full

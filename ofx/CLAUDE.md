@@ -49,11 +49,16 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   "Setup" after the 2nd OFX page: Advanced (VRAM Reserve, Save Default, the Version label
   "x.y.z (git hash)", so a Flame test shows which build is loaded: 3 rows) | Licence | Models |
   Support. Group ids `grpGpu` and `grpAdvanced` are new (`grpPerf` is gone, `grpMotion` kept);
-  param names unchanged. Layout in Flame UNVERIFIED since this change.
+  param names unchanged. Layout with 84/85/87 checked in Flame 2027.2 on the dev box (user, 2026-12-27: "UI looks good").
 - **41.** Plain string fields get a caption label above them ("Token used HH:MM, not stored").
 - **44.** Frames without a matte show a faint "no media"-style marker in the matte output: stripes
-  at 0.08, caption at 0.30 (PROCESSING / NOT CONNECTED / NOT SUPPORTED; "Show Marker" off gives
-  plain black), and, always drawn, SETUP REQUIRED / MATTE MISSING / FAILED / CANCELLED (59, 71).
+  at 0.08, caption at 0.30. **89 (user, 2026-12-27): Show Marker is off by default** and governs every
+  caption except SETUP REQUIRED (always drawn, both outputs, 59). Off: plain black matte, plain source on
+  the image output; failing frames (71 MATTE MISSING / FAILED / CANCELLED, 85 NOT PROCESSED, 88 PROCESSING)
+  still fail the render and keep their footer (user chose: keep failing). On: as before, the 71/85 failures
+  also on the image output. Before 89 SETUP REQUIRED was hidden with the marker off (a gap against 59).
+  Saved nodes that stored the old default keep the marker on; ones at the default switch off (UNVERIFIED
+  which Flame stores). Systest: `create_instance` (default), `gate`, `process` (MATTE MISSING with it off).
 - **46.** Paths logged as-is; Collect Logs asks users to review the bundle. **48.** Flame forces an
   RGBA output; alpha (Flame's matte output) carries the matte or marker.
 - **58.** **Image output = matte overlay:** source × (1 − 0.3·m) + magenta (1, 0, 1) × 0.3·m per RGB
@@ -69,6 +74,17 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   node); Purge Cache (node) clears it. A duplicate errors too: a copy shares every param, and a
   content record couldn't tell it from an upstream change (user chose the error). How Flame
   shows a failed render, and whether Batch Render stops: UNVERIFIED (test in Flame).
+- **88. A frame still processing fails the render** (PROPOSED, user 2026-12-27, issue #7). Flame keeps every
+  successful render in its own cache, so a PROCESSING marker served as a success stayed there: a Write File right
+  after the job (a production machine, 2026-12-11) wrote it for the frames the hook's refresh doesn't touch (it steps only the
+  current frame). People scrub a new matte and so ask again, but a re-render after an upstream change, a pipeline
+  or an MCP render may not (user). Now render draws the PROCESSING marker as before (Show Marker respected, image =
+  plain source), sets a warning-level footer and throws `kOfxStatFailed`. Flame test (probe build, the dev box,
+  2026-12-27, dummy worker, 40 frames): no frame kept, the viewer asked again every ~5 s, the result showed after
+  the job, the hook's refresh as before. 1.2.0 build, real model: a Write File started during the job stopped on
+  frame 1 ("Plugin rendering failed", nothing written); after the job it wrote all frames. UNVERIFIED: long jobs
+  (does Flame keep asking), playback, Batch Render, macOS. The hook (49) stays: it shows
+  the matte when the job ends without a step by hand. Systest `process` checks the failed status and the level.
 - **78. One Process at a time** (2026-11-16, Flame test on UHD: clicks queued behind the blocked UI
   thread, or delivered during the modal VRAM question, ran a second full `process()` while the first
   job held the GPU; the second job hit the busy worker and died). `process()` holds a process-wide
@@ -96,7 +112,7 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   matte, always used; a thumbnail difference above `kSourceChangedThreshold` (0.05, tunable, mean
   |diff| of cell means / (mean + floor 0.01); grain 0.014-0.038, other picture 0.15+) only sets the
   footer "Source changed since Process" (WARN once per run). Missing file: PROCESSING and 71 as before;
-  a frame outside the index (the range or the clip grew, 85): NOT PROCESSED marker, render not failed. No index (old caches, Purge All): the exact lookup, unchanged. **Copies
+  a frame outside the index (the range or the clip grew, 85): NOT PROCESSED marker, render failed (as 71). No index (old caches, Purge All): the exact lookup, unchanged. **Copies
   keep referencing the same results; reprocessing a copy gives it its own run** (changes 71's duplicate
   error). Purge Cache (node) deletes by the index without fetching frames (the old fetch path remains
   as the fallback); purging one of two nodes sharing a run removes both's mattes. Indexes age out with
@@ -174,7 +190,10 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   `resolveRange` (run_plan.h) clamps; In after Out or after the clip = an error before anything is read. Only
   the range is fetched, ROI-scanned, motion-analysed, staged and processed; the index (80) records it. Render:
   outside the current range = black matte (image = plain source), a message-level footer; inside but outside
-  the run's index (range grew) = NOT PROCESSED marker, not failed; narrowing needs no Process. Not in the key
+  the run's index (range grew) = NOT PROCESSED marker on both outputs and a failed render, as 71 (user,
+  2026-12-26: a marker frame must not be written or cached as a result); narrowing needs no Process. Flame 2027.2
+  (2026-12-27): a Write File with frames outside the range wrote them black; after widening without Process it
+  stopped on frame 1, nothing written. Not in the key
   (like Chunk Size). Another range = a new run using only its mattes (older ones age out, not deleted).
   Status / ROI field show "frames a-b" (may be cut at four-digit numbers). No CLI flag. Systest `range`.
 - **62.** Merge: **Smooth** (default) = crossfade weights shaped by smoothstep

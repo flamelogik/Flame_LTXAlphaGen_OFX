@@ -1,7 +1,8 @@
 # cli/ — ltxag-run, the headless front end
 
 Part of the design notes (root `CLAUDE.md` has the overview and the decision index). Status: PROPOSED
-(agent-built 2026-12-25 on a branch, not yet run on a GPU machine with the real model).
+(agent-built 2026-12-25; real model on Rocky 9: 512x512x33 bf16 matte error 0.0045 and a clean SIGTERM
+mid-denoise, 2026-12-25; the Follow A/B and its re-run through `tools/follow_ab.py`, 2026-12-26/27).
 
 ## What and why
 
@@ -135,6 +136,10 @@ manifest and staging rows with the old inline code):
 
 ## Open / UNVERIFIED
 
-- The real model through the CLI (no runtime on the dev box): wiring tested with the fake server only.
-- Rocky 9 build (glibc 2.34) and the macOS build of the CLI: not built yet.
+- **macOS: not shipped (user, 2026-12-27).** CMake builds the CLI and its tests only off Apple (`LTXAG_CLI`).
+  On a Mac (M1 Ultra) it built and planned with the MPS model, but its tests assume CUDA: `test_run_plan`'s replay uses
+  `fakeProbe` with mps false, `test_cli`'s fake 48 GB GPU is below the MPS model's ~45 GB need (refused), and
+  the SIGTERM tests read `/proc`. To port: mps-aware replay and fake GPU sizes, `ps` instead of `/proc`, then
+  a real-model run and a mid-job SIGTERM on a Mac (no subreaper; MPS work runs on ~20 s after a kill). The
+  README invites interest via an issue.
 - `--roi X,Y,W,H` meaning (bounds grown like the alpha's, not an exact crop): to be confirmed.

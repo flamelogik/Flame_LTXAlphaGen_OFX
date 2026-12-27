@@ -127,6 +127,16 @@ set_target_properties(${BUNDLE_NAME} PROPERTIES
 
 # The headless CLI (cli/CLAUDE.md): the plugin's planning code (run_plan.cpp) in a command-line tool,
 # installed as <bundle>/Contents/Resources/bin/ltxag-run (copied there by bundle_resources).
+# Linux only for now (user, 2026-12-27): its tests assume the CUDA memory model and /proc; the macOS port
+# (MPS plan in the tests, ps instead of /proc, a real-model and cancel check) is left for later.
+if(APPLE)
+  set(LTXAG_CLI OFF)
+else()
+  set(LTXAG_CLI ON)
+endif()
+set(LTXAG_CLI_COPY "")
+set(LTXAG_CLI_DEP "")
+if(LTXAG_CLI)
 add_executable(ltxag_run cli/ltxag_run.cpp ofx/src/run_plan.cpp ofx/src/log.cpp ofx/src/user_config.cpp
   ofx/src/transport.cpp ofx/src/process.cpp ofx/src/cache.cpp ofx/src/matte_index.cpp ${LTXAG_PLATFORM_SOURCES})
 target_link_libraries(ltxag_run PRIVATE ltxag_core ${LTXAG_PLATFORM_LIBS} pthread)
@@ -135,6 +145,11 @@ target_compile_definitions(ltxag_run PRIVATE LTXAG_DEV_BUILD=$<BOOL:${LTXAG_DEV_
   LTXAG_VERSION="${LTXAG_VERSION}" LTXAG_GIT="${LTXAG_GIT}")
 target_compile_options(ltxag_run PRIVATE -Wall -Wextra)
 set_target_properties(ltxag_run PROPERTIES OUTPUT_NAME ltxag-run RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(LTXAG_CLI_COPY
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${BUNDLE_DIR}/Contents/Resources/bin
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ltxag_run> ${BUNDLE_DIR}/Contents/Resources/bin/ltxag-run)
+set(LTXAG_CLI_DEP ltxag_run)
+endif()
 
 # Python worker and Model Page helper go into the bundle's Resources
 # (refreshed on every build, not only when the .ofx relinks).
@@ -153,9 +168,8 @@ add_custom_target(bundle_resources ALL
           ${BUNDLE_DIR}/Contents/Resources/licence.txt
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/flame_hook
           ${BUNDLE_DIR}/Contents/Resources/flame_hook
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${BUNDLE_DIR}/Contents/Resources/bin
-  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ltxag_run> ${BUNDLE_DIR}/Contents/Resources/bin/ltxag-run
-  DEPENDS ${BUNDLE_NAME} ltxag_run)
+  ${LTXAG_CLI_COPY}
+  DEPENDS ${BUNDLE_NAME} ${LTXAG_CLI_DEP})
 
 enable_testing()
 # Python used by the worker tests; needs numpy importable in isolated mode (-I),
@@ -211,7 +225,8 @@ target_link_libraries(test_prep_status PRIVATE ltxag_core)
 add_test(NAME prep_status COMMAND test_prep_status)
 
 # The CLI (cli/CLAUDE.md): the shared planning code against the plugin's former inline code and the CLI's
-# --estimate; the CLI end to end with the dummy worker (needs WORKER_TEST_PYTHON with numpy).
+# --estimate; the CLI end to end with the dummy worker (needs WORKER_TEST_PYTHON with numpy). Linux only.
+if(LTXAG_CLI)
 add_executable(test_run_plan cli/tests/test_run_plan.cpp ofx/src/run_plan.cpp ofx/src/log.cpp ofx/src/user_config.cpp
   ofx/src/cache.cpp ofx/src/transport.cpp ofx/src/matte_index.cpp ofx/src/process.cpp ${LTXAG_PLATFORM_SOURCES})
 target_link_libraries(test_run_plan PRIVATE ltxag_core ${LTXAG_PLATFORM_LIBS} pthread)
@@ -223,6 +238,7 @@ add_test(NAME cli
   COMMAND ${WORKER_TEST_PYTHON} -B -m unittest discover -s ${CMAKE_SOURCE_DIR}/cli/tests -p "test_*.py")
 set_tests_properties(cli PROPERTIES ENVIRONMENT
   "LTXAG_RUN=${BUNDLE_DIR}/Contents/Resources/bin/ltxag-run;LTXAG_TEST_JOB_PYTHON=${WORKER_TEST_PYTHON}")
+endif()
 
 # System test host (systest/README.md): loads the bundle like Flame and runs end-to-end
 # scenarios. Not a ctest: it needs the isolated HOME and fake windows of systest/run_systest.sh.

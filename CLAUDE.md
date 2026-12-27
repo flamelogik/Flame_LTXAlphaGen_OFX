@@ -131,13 +131,24 @@ only, BSD, `VENDORED.txt`). Plugin id `com.janklier.ltx.alphagen`, version from 
   nothing under $HOME (paths from flags, `--config`, `--state-dir`); SIGTERM = Cancel, exit 143. Installed in the bundle
   at `Contents/Resources/bin/`. Contract and limits: `cli/CLAUDE.md`. Real model path and Rocky 9 build UNVERIFIED.
 
+- **84. PROPOSED (user, 2026-12-26, #9): Reverse** (boolean in the Frames column): the model sees the frames last to
+  first; key `|dir=rev`, Forward unchanged. **85. PROPOSED (user, 2026-12-26, #8): Range In / Range Out** (from 1 at the
+  clip's first frame, 0 = start/end): only the range is processed, black matte outside, a grown range shows NOT
+  PROCESSED; not in the key. **86. PROPOSED (2026-12-26): empty-chunk warning** (chunk max < 0.05: WARN, job status
+  `empty_chunks`, Status and footer name the chunk). Detail: `ofx/CLAUDE.md`, `worker/CLAUDE.md`.
+- **87. PROPOSED (user, 2026-12-26, #11): Follow Subject** (ROI column boolean): a fixed-size crop (largest per-frame
+  alpha box + margin, >= 512, x32) that moves with the alpha, centre smoothed over 9 frames, clamped inside the image
+  (the subject drifts at the edges); empty-alpha frames render black and gaps split the run into segments; Chunk Size
+  Auto = Quarter; an empty chunk is retried once at half length by job.py (`follow_retry=0` = off). Key
+  `|roi=follow<hash>,w,h,k`, Fixed unchanged. CLI `--roi-follow`; A/B `tools/follow_ab.py`. Detail: `ofx/ROI.md`.
+
 **In `ofx/CLAUDE.md`:** 11/19 Unload GPU param · 18/21 three-level defaults ·
 26/72 resolution limit (6K refused) · 30/61 chunks and Chunk Size · 36 disk cache ·
-37/52 layout · 38 licence + model gate · 41 caption labels · 44 markers · 46 paths logged as-is ·
+37/52 layout · 38 licence + model gate · 41 caption labels · 44/89 markers (Show Marker off by default) · 46 paths logged as-is ·
 48 RGBA output · 58 matte overlay · 59 SETUP REQUIRED on both
-outputs · 62 Merge (Smooth in C++) · 63 ROI = source alpha · 64/65 C++ platform layer and macOS
+outputs · 62 Merge (Smooth in C++) · 63/87 ROI (`ofx/ROI.md`) · 64/65 C++ platform layer and macOS
 memory · 68 effective precision (fp16) · 71 processed record: pass-through or failed render ·
-74 Frame Hold param, held chunks · 75 Auto hold (motion while staging, per-chunk plan) · 78 one Process at a time · 79 preparing window · 80 per-run matte index.
+74 Frame Hold param, held chunks · 84 Reverse · 85 Range In/Out · 75 Auto hold (motion while staging, per-chunk plan) · 78 one Process at a time · 79 preparing window · 80 per-run matte index · 88 a frame still processing fails the render (#7).
 
 **In `ofx/MEMORY.md`:** 12/32 VRAM reserve · 34 no silent downgrade · 56 preflight, memory warning and record · 82 Memory tiers, offload, Disk flag, simulation.
 

@@ -177,6 +177,10 @@ overlap >= base/hold, min 2; too short = plain 86), joined as Smooth (`join_halv
 Status `retried_chunks` [[n, first, last, found]], footer "...; retried at half length: found|still empty". The
 resident worker is kept for it (first request unload false, the retry or an empty request unloads), so the model
 loads once. Planned in job.py, so plugin and CLI retry alike. Test hook `$LTXAG_DUMMY_EMPTY_OVER`.
+**Crop-edge glow** (87): the model leaves a faint glow (<= 0.05, fading over ~64 px) along the edges of the crop it saw,
+a rectangle after paste-back. `clear_crop_edge` (Follow only) fades values < 0.05 near inner crop edges, knee to 0.1,
+>= 0.1 untouched. Real A/B mattes: border step 0.048 -> 0.000, subject unchanged. Real-model re-run with the fix
+(2026-12-27, Follow 33/73/145): subject bit-identical, same frames found, faint pixels (0.005-0.05) -75 %.
 
 ## Merge (decision 62, Flow Warp)
 

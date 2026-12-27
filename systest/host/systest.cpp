@@ -389,6 +389,7 @@ struct Ctx {
       in->setBool("enforceGate", true);
       in->setDouble("simSeconds", 2.0);
     }
+    in->setBool("showMarker", true);  // the marker checks below; the off default (89) is tested on its own
     return in;
   }
 
@@ -478,6 +479,7 @@ void testCreate(Ctx& c) {
   Scene sc{320, 240, 9, AlphaMode::Opaque};
   auto in = c.host->createInstance(sc.w, sc.h, sc.n, sc.source());
   CHECK(in->getInt("initialized") == 1, "new node marked initialized");
+  CHECK(in->getInt("showMarker") == 0, "new node: Show Marker off (decision 89)");
   const std::string id = in->getString("nodeId");
   CHECK(id.size() == 8 && id.find_first_not_of("0123456789abcdef") == std::string::npos, "nodeId is 8 hex: " + id);
   CHECK(in->echoes > 0, "the host echoed the plugin's setValues");
@@ -541,6 +543,9 @@ void testGate(Ctx& c) {
     }
   CHECK(grey, "SETUP REQUIRED: image output = the marker (decision 59)");
   checkMarker(r, "SETUP REQUIRED");
+  in->setBool("showMarker", false);  // decision 89: SETUP REQUIRED shows with the marker off too
+  checkMarker(in->render(0), "SETUP REQUIRED with Show Marker off");
+  in->setBool("showMarker", true);
   CHECK(!in->enabled("process"), "Process disabled while the gate is closed");
   const size_t m = in->messages.size();
   in->press("process");
@@ -583,8 +588,13 @@ void testProcess(Ctx& c) {
   bool sawProcessing = false;
   Job j = runJob(*in, c.jobTimeout(), [&](Job&) {
     if (!sawProcessing) {
-      in->render(10);  // Flame renders right after the button press (decision 49)
+      const Rendered r = in->render(10);  // Flame renders right after the button press (decision 49)
       sawProcessing = contains(in->persistent, "Processing: this frame is not ready");
+      // Decision 88: the frame fails, so the host keeps no PROCESSING frame; the footer stays a warning.
+      if (sawProcessing) {
+        CHECK(r.status == kOfxStatFailed, "PROCESSING fails the render: status " + std::to_string(r.status));
+        CHECK(in->persistentLevel != "error", "PROCESSING footer is not an error: " + in->persistentLevel);
+      }
     }
   });
   REQUIRE(j.state == "done", "job state " + j.state + " " + j.message);
@@ -651,8 +661,22 @@ void testProcess(Ctx& c) {
   CHECK(in->getString("cacheInfo") == "0.0 GB used", "purge all: " + in->getString("cacheInfo"));
   checkFailed(in->render(5), "processed node, cache gone");
   CHECK(contains(in->persistent, "Matte missing"), "footer: " + in->persistent);
-  in->setBool("showMarker", false);
-  checkFailed(in->render(5), "Show Marker off does not hide MATTE MISSING");
+  in->setBool("showMarker", false);  // decision 89: no marker, but the render still fails, footer kept
+  {
+    const Rendered r = in->render(5);
+    CHECK(r.status == kOfxStatFailed, "Show Marker off: MATTE MISSING still fails the render");
+    CHECK(alphaStats(r).max == 0.0f, "Show Marker off: the matte output is black");
+    CHECK(contains(in->persistent, "Matte missing") && in->persistentLevel == "error",
+          "Show Marker off: error footer kept: " + in->persistent);
+    std::vector<float> src(size_t(sc.w) * sc.h * 4);
+    sc.frame(5, src);
+    float worst = 0;
+    for (int y = 0; y < r.h; ++y)
+      for (int x = 0; x < r.w; ++x)
+        for (int k = 0; k < 3; ++k)
+          worst = std::max(worst, std::fabs(r.px(x, y)[k] - src[(size_t(y) * sc.w + x) * 4 + k]));
+    CHECK(worst < 1e-6f, "Show Marker off: image output = the plain source, error " + std::to_string(worst));
+  }
   in->setBool("showMarker", true);
   // Purge Cache (this node) resets it to never processed: pass-through.
   in->press("purgeCache");
@@ -761,7 +785,7 @@ void testReverse(Ctx& c) {
 
 // Decision 85: Range In / Out (counted from 1 at the clip's first frame). Process reads only the range's
 // frames; frames outside get a black matte (the plain source on the image output, render OK, a note);
-// frames the range gained since Process show NOT PROCESSED (no failure); a narrower range needs no Process;
+// frames the range gained since Process show NOT PROCESSED and fail the render (as 71); a narrower range needs no Process;
 // an empty range is an error. With Reverse the range runs last to first.
 void testRange(Ctx& c) {
   c.readyConfig();
@@ -793,9 +817,9 @@ void testRange(Ctx& c) {
     checkMatte(in->render(f), sc, f, black, 0.0f, "outside the range t=" + std::to_string(f));
     CHECK(contains(in->persistent, "Outside Range"), "outside the range footer: " + in->persistent);
   }
-  // The range grows: the new frames were never processed (a marker, no failed render).
+  // The range grows: the new frames were never processed (the marker on both outputs, a failed render).
   in->setInt("rangeIn", 1);
-  checkMarker(in->render(5), "a frame the range gained");
+  checkFailed(in->render(5), "a frame the range gained");
   CHECK(contains(in->persistent, "Not processed"), "gained frame footer: " + in->persistent);
   checkMatte(in->render(20), sc, 20, lumaOf, 4e-3f, "still processed t=20");
   // A narrower range needs no Process.

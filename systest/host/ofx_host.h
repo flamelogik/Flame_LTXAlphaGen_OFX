@@ -125,6 +125,7 @@ class Instance {
 
   std::vector<Message> messages;  // sendMessage, in order
   std::string persistent;         // the current footer message ("" = none)
+  std::string persistentLevel;    // its level: "error", "warning", "message" ("" = none)
   std::vector<Reply> replies;     // answers to the next questions; empty -> defaultReply
   Reply defaultReply = Reply::None;
   std::function<void()> onQuestion;  // runs while a question is "on screen", before the reply
