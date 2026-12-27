@@ -219,6 +219,60 @@ class JobTest(unittest.TestCase):
         self.assertTrue(np.all(np.diff(j[:, 0, 0]) >= -1e-6))
         np.testing.assert_allclose(job.join_halves(a, a, 33, 12, 1, False), np.full((33, 2, 2), 0.2), atol=1e-6)
 
+    def test_retry_failure_releases_held_worker(self):
+        # Decision 87 + 6 (review of PR #14): the resident worker kept for a retry (Unload on) is unloaded when
+        # the retry cannot start, and killed when it is cancelled. job.main() runs in a child with a stand-in
+        # ResidentChannel: the first request returns one empty 33-frame chunk; the retry's channel raises.
+        harness = r'''
+import json, os, queue, sys
+sys.path.insert(0, sys.argv[1])
+import job
+from ltxag_worker import transport
+import numpy as np
+made, calls = [], []
+class Chan:
+    def __init__(self, m, req, progress, tracker):
+        if made:
+            raise KeyboardInterrupt if os.environ["FAIL"] == "cancel" else RuntimeError("worker failed to load")
+        made.append(self)
+        self.proc, self.server_pid, self.lines = None, 4242, queue.Queue()
+        for i, (s, n) in enumerate(req["chunks"]):
+            transport.write_mattes(f"{req['out_prefix']}_{i}.bin", np.zeros((n, m["height"], m["width"]), np.float32))
+            self.lines.put(f"chunk_done {i}")
+        self.lines.put("done")
+        self.lines.put(job.EOF_LINE)
+    def kill(self):
+        calls.append("kill")
+    def finish(self):
+        return ""
+    def exit_text(self):
+        return "stand-in"
+job.ResidentChannel = Chan
+job.release_server = lambda m, req, ch, p, t: calls.append("release" if ch is made[0] else "release-other")
+sys.argv = ["job.py", sys.argv[2], "--no-ui"]
+job.main()
+print("CALLS " + json.dumps(calls))
+'''
+        rng = np.random.default_rng(7)
+        frames = (0.2 + 0.8 * rng.random((33, 4, 6, 3))).astype(np.float16)
+        for fail, want in (("error", ["release"]), ("cancel", ["kill"])):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as root:
+                job_id = f"test-{os.getpid()}-retryfail-{fail}"
+                keys = [f"rf{i:014x}" for i in range(33)]
+                manifest = {"job_id": job_id, "input": stage(job_id, frames), "width": 6, "height": 4, "frames": 33,
+                            "chunks": [[0, 33]], "frame_keys": keys, "contrib": [[[0, 1.0]]] * 33, "cache_root": root,
+                            "worker": "unused", "worker_python": sys.executable, "worker_socket": root + "/w.sock",
+                            "model_dir": root, "unload": True, "seconds": 0.1, "simulate": "none",
+                            "precision": "bf16", "title": "test", "empty_retry": {"overlap": 12}}
+                mpath = f"{STAGING}/ltxag_job_{job_id}.json"
+                with open(mpath, "w") as f:
+                    json.dump(manifest, f)
+                p = subprocess.run([sys.executable, "-I", "-B", "-c", harness, WORKER_DIR, mpath], timeout=60,
+                                   capture_output=True, text=True, env=dict(os.environ, HOME=root, FAIL=fail))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                calls = json.loads(p.stdout.split("CALLS ", 1)[1])
+                self.assertEqual(calls, want)
+
     def test_empty_chunk_retry(self):
         # Decision 87: a 33-frame chunk comes back empty (the dummy's test hook: chunks longer than N frames
         # are black), is retried at half length (25 + 25) and found; with N below 25 it stays empty.

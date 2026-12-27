@@ -363,6 +363,21 @@ class CliTest(unittest.TestCase):
             a.tofile(fh)
         return a, centres
 
+    def test_follow_opaque_alpha_plans_plain(self) -> None:
+        """--roi-follow on an opaque alpha: no ROI, so no Follow; Chunk Size Auto plans as without the flag
+        (the plugin applies the Follow chunk rule only when Follow is on; review of PR #14)."""
+        inp = os.path.join(self.dir, "opaque.ltxa")
+        a = write_ltxa(inp, 512, 320, 40, 4)
+        a[..., 3] = 1.0
+        with open(inp, "wb") as fh:
+            fh.write(struct.pack("<4sIIIII", b"LTXA", 1, 512, 320, 40, 4))
+            a.tofile(fh)
+        rc, out, err = self.run_cli(*self.job_args(inp, "--roi-follow", "--hold", "1"))
+        self.assertEqual(rc, 0, err)
+        rec = json.loads(out[-1])
+        self.assertFalse(rec["settings"]["roi_follow"])
+        self.assertEqual(rec["settings"]["chunk"], "full")  # Auto's longest size, not Follow's Quarter
+
     def test_follow_subject(self) -> None:
         """--roi-follow: a 512 crop moves with the disc; every matte lands where the disc is; the empty-alpha
         frames are skipped (black); Black Out keeps working with the moving crop."""

@@ -851,11 +851,11 @@ def main() -> int:
         tracker.note(f"Retrying chunk {names} at half length")
         halves: dict[int, np.ndarray] = {}
         state, message = "failed", "retry not started"
+        first = channel  # the server kept for this retry (hold_server): unloaded or killed if the retry fails
         try:
             if m.get("worker_python"):
                 req = dict(request, chunks=plan, holds=plan_holds, out_prefix=retry_prefix,
                            unload=bool(m.get("unload", True)))
-                first = channel
                 channel = ResidentChannel(m, req, progress, tracker)
                 if first is not None and first.proc is not None and first.server_pid == channel.server_pid:
                     channel.proc = first.proc  # our child: poll() reaps it
@@ -864,9 +864,13 @@ def main() -> int:
             state, message = drive(channel, plan, lambda r, res: halves.__setitem__(r, res), retry_prefix)
         except KeyboardInterrupt:
             state, message = "cancelled", "cancelled by user"
+            if hold_server and first is not None:
+                first.kill()  # decision 6: a cancelled job leaves no worker holding the GPU
         except Exception as exc:  # noqa: BLE001 - the retry is best effort: the job keeps its first result
             log.error(f"retry: could not run: {exc}")
             message = str(exc)
+            if hold_server and first is not None:
+                release_server(m, request, first, progress, tracker)  # decision 6, as without a retry
         if state == "cancelled":
             return state, message
         if state != "done":

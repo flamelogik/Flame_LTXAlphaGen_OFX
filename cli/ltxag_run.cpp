@@ -514,7 +514,9 @@ struct Planned {
 
 // The plugin's process() from the crop size to the preflight (plugin.cpp), with Unload GPU always on (the CLI
 // unloads at the end) and a refusal where the plugin would ask Yes/No (never a silent matte-changing switch).
-Planned planMemory(const MemoryProbe& p, const Options& o, const UserConfig& cfg, int cw, int ch, int n) {
+// follow: Follow Subject is actually on (the plugin applies followChunkMode only then; an opaque alpha = no ROI).
+Planned planMemory(const MemoryProbe& p, const Options& o, const UserConfig& cfg, int cw, int ch, int n,
+                   bool follow) {
   Planned r;
   const RunDefaults d = runDefaults(p.vram(), cfg, kMps);
   r.head = d.headroomGB;
@@ -523,7 +525,7 @@ Planned planMemory(const MemoryProbe& p, const Options& o, const UserConfig& cfg
   r.prec = o.precision.empty() ? d.precision : o.precision == "fp8" ? 1 : 0;
   if (offloadTier(r.requested)) r.prec = 1;  // Balanced / Low Memory run fp8 (plugin precisionIndex)
   r.chunkMode = chunkModeOf(o.chunk);
-  if (o.roiFollow) r.chunkMode = followChunkMode(r.chunkMode);  // decision 87: Auto takes Quarter
+  if (follow) r.chunkMode = followChunkMode(r.chunkMode);  // decision 87: Auto takes Quarter
   r.hold = holdOf(o.hold);
   r.simV = simSetting("LTXAG_SIM_VRAM_GB", cfg, "sim_vram_gb");
   r.simR = simSetting("LTXAG_SIM_RAM_GB", cfg, "sim_ram_gb");
@@ -723,7 +725,7 @@ int runEstimate(const Options& o) {
   const MemoryProbe p = cliProbe(o.stateDir.empty() ? "" : o.stateDir + "/run/worker.sock",
                                  simSetting("LTXAG_SIM_VRAM_GB", cfg, "sim_vram_gb"),
                                  simSetting("LTXAG_SIM_RAM_GB", cfg, "sim_ram_gb"));
-  Planned r = planMemory(p, o, cfg, crop.w, crop.h, o.frames);
+  Planned r = planMemory(p, o, cfg, crop.w, crop.h, o.frames, o.roiFollow);  // no alpha to resolve
   if (std::max(crop.w, crop.h) >= kMaxLongSide)
     r.refusal = "the frame or ROI is " + std::to_string(crop.w) + "x" + std::to_string(crop.h) +
                 ": too large for the LTX model (6K and above)";
@@ -926,7 +928,7 @@ int runJob(const Options& o) {
   // Memory tier, chunk plan and preflight: the plugin's code (run_plan.h).
   const MemoryProbe probe = cliProbe(socket, simSetting("LTXAG_SIM_VRAM_GB", cfg, "sim_vram_gb"),
                                      simSetting("LTXAG_SIM_RAM_GB", cfg, "sim_ram_gb"));
-  Planned pl = planMemory(probe, o, cfg, box.w, box.h, Ns);
+  Planned pl = planMemory(probe, o, cfg, box.w, box.h, Ns, follow);
   if (follow && pl.hold != 0)  // decision 87: per segment (no chunk spans a skipped frame)
     pl.plan.chunks = planSegments(segmentLengths(staged), pl.plan.sizeIdx, pl.hold, pl.plan.overlap, {});
   if (kMps && pl.prec == 1)
