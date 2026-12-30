@@ -451,7 +451,8 @@ void reapAll(double graceSec, const std::string& socket) {
 
 // ---- memory views (run_plan.h) ----
 
-// Test hook: $LTXAG_TEST_VRAM_GB="free,total" / $LTXAG_TEST_RAM_GB="available,total" stand in for NVML
+// Test hook, kept in release builds: the release ctest (package_release.sh, CI) needs it (cli/CLAUDE.md).
+// $LTXAG_TEST_VRAM_GB="free,total" / $LTXAG_TEST_RAM_GB="available,total" stand in for NVML
 // and /proc/meminfo, so tests plan the same on any machine (cli/tests). Not for users.
 bool testPair(const char* env, double& a, double& b) {
   const char* e = std::getenv(env);
@@ -764,6 +765,11 @@ int runJob(const Options& o) {
   const int lockFd = ::open((state + "/ltxag-run.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
   if (lockFd < 0 || flock(lockFd, LOCK_EX | LOCK_NB) != 0)
     return fail(o, rec, kExitRefused, "busy", "another ltxag-run is using the state folder " + state);
+  // Our resident worker never outlives a run, so a record of one found under the lock is stale (a killed server
+  // cannot remove it). Trusting it would count its memory, wait on its dead socket and let reapAll kill
+  // whatever process now has its pid (review of PR #14).
+  for (const char* f : {"/run/worker.sock.json", "/run/worker.sock"})
+    if (::unlink((state + f).c_str()) == 0) LOGI("cli: removed a stale %s from an earlier run", f + 1);
 
   UserConfig cfg = cfgFile;
   if (!o.modelDir.empty()) cfg["model_dir"] = o.modelDir;

@@ -132,7 +132,11 @@ manifest and staging rows with the old inline code):
   dummy and with a fake resident server (`cli/tests/fake_server.py`, `$LTXAG_TEST_WORKER`): exit 143,
   nothing survives, no outputs.
 - Test hooks (not for users): `$LTXAG_TEST_VRAM_GB=free,total`, `$LTXAG_TEST_RAM_GB=available,total`,
-  `$LTXAG_TEST_WORKER=<server script>`.
+  `$LTXAG_TEST_WORKER=<server script>`. **Kept in release builds on purpose** (user, 2026-12-30, after the PR #14
+  review): `package_release.sh` (and so the release CI) runs ctest on the release binary, and the `cli` and
+  `run_plan` tests need them (fixed memory numbers, the fake worker). `LTXAG_TEST_VRAM_GB` can claim a bigger GPU
+  than there is, so it switches the memory check off; environment variables are the operator's, as for the
+  plugin's `LTXAG_SIM_*`. Never set them on a production machine.
 
 ## Open / UNVERIFIED
 
@@ -143,3 +147,7 @@ manifest and staging rows with the old inline code):
   a real-model run and a mid-job SIGTERM on a Mac (no subreaper; MPS work runs on ~20 s after a kill). The
   README invites interest via an issue.
 - `--roi X,Y,W,H` meaning (bounds grown like the alpha's, not an exact crop): to be confirmed.
+- Licence (user, 2026-12-30): the gate passes on the acceptance in the `--config` file, also another user's (the
+  person who ran Setup accepts for the studio); the README's Command line section says so.
+- A stale `<state>/run/worker.sock*` (a killed server cannot remove it) is deleted right after taking
+  `ltxag-run.lock`: our worker never outlives a run (review of PR #14; `test_stale_worker_record_ignored`).

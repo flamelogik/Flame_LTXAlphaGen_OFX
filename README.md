@@ -374,6 +374,13 @@ reachable), but Flame need not run there. Input Colour Auto uses Flame's ACES
 2.0 OCIO config when Flame is installed; elsewhere pass `--ocio-config` (or set `$OCIO`), or use
 `--colour bypass`.
 
+**Licence.** `ltxag-run` checks the same LTX licence acceptance as the plugin: the one stored in
+the `config.conf` you pass with `--config`. A pipeline or render account may use the config of the
+person who ran Setup, so that person's acceptance covers the runs. Accept the terms on behalf of
+the studio that will use the mattes; the studio is responsible for the LTX licence, including
+the revenue threshold above which a paid licence from Lightricks is needed (see
+[Licensing](#licensing)).
+
 **Input.** One `.ltxa` file: a short header (`LTXA`, version 1, width, height, frame count,
 channels), then the frames as float16, rows top-down. Three channels = RGB; four = RGBA, where
 the alpha is the ROI source, like the node's Matte input. The exact layout is in `ltxag-run --help`.
@@ -610,8 +617,9 @@ each node.
   Flame shows). 0 in Range In means from the start, 0 in Range Out to the end. Process then reads
   and processes only those frames, so the ROI and the motion are measured over the range only,
   which keeps the crop tight when the subject moves a lot over the whole shot. Frames outside the
-  range get a black matte. If you widen the range later, the new frames show `NOT PROCESSED`
-  until you press Process again; narrowing it needs no new Process. The ROI field and the Status
+  range get a black matte. If you widen the range later, the new frames have no matte until you
+  press Process again: they are black (with Show Marker on, `NOT PROCESSED`) and their render
+  fails, so a Write File cannot write them. Narrowing the range needs no new Process. The ROI field and the Status
   show the range of the last Process.
 
 ### ROI (Alpha)

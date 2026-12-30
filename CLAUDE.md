@@ -129,7 +129,8 @@ only, BSD, `VENDORED.txt`). Plugin id `com.janklier.ltx.alphagen`, version from 
   foreground, so a run gives the plugin's mattes for the same settings. Headless differences: no windows; where the
   plugin asks Yes/No it refuses (exit 3); its own resident worker in `--state-dir`, always unloaded; no refresh marker;
   nothing under $HOME (paths from flags, `--config`, `--state-dir`); SIGTERM = Cancel, exit 143. Installed in the bundle
-  at `Contents/Resources/bin/`. Contract and limits: `cli/CLAUDE.md`. Real model path and Rocky 9 build UNVERIFIED.
+  at `Contents/Resources/bin/`, Linux only (the macOS bundle leaves it out, 2026-12-27). Contract and limits:
+  `cli/CLAUDE.md`. Real model on a Rocky 9 build verified (2026-12-25: matte error 0.0045, clean SIGTERM mid-denoise).
 
 - **84. PROPOSED (user, 2026-12-26, #9): Reverse** (boolean in the Frames column): the model sees the frames last to
   first; key `|dir=rev`, Forward unchanged. **85. PROPOSED (user, 2026-12-26, #8): Range In / Range Out** (from 1 at the

@@ -246,6 +246,27 @@ class CliTest(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertTrue(any(line.startswith("ltxag error setup") for line in out))
 
+    def test_stale_worker_record_ignored(self) -> None:
+        """A worker.sock.json left by a killed run whose pid now belongs to another process (review of PR #14):
+        the run neither reuses nor waits for it, and never kills that process."""
+        inp = os.path.join(self.dir, "in.ltxa")
+        write_ltxa(inp, 200, 120, 12, 3)
+        args = [a for a in self.job_args(inp, *self.real_setup(), "--hold", "1") if a != "--dummy"]
+        bystander = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        try:
+            run = os.path.join(self.state, "run")
+            os.makedirs(run, exist_ok=True)
+            with open(os.path.join(run, "worker.sock.json"), "w") as f:
+                json.dump({"pid": bystander.pid, "precision": "bf16", "state": "busy", "time": time.time(),
+                           "name": "python3", "vram_gb": 30.0}, f)
+            rc, out, err = self.run_cli(*args, timeout=90)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out[-1])["state"], "done")
+            self.assertIsNone(bystander.poll(), "the process named in the stale record was killed")
+        finally:
+            bystander.kill()
+            bystander.wait()
+
     def test_sigterm_resident(self) -> None:
         """SIGTERM while the resident server (own session, started by job.py) works: nothing survives."""
         inp = os.path.join(self.dir, "in.ltxa")
