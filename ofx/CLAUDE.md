@@ -4,10 +4,11 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 
 ## Source files
 
-- `src/plugin.cpp`: the effect (params, layout, gate, preflight, Process, render, defaults,
-  Collect Logs, job and setup watchers). `chunk_plan.*`: planner, crossfade weights, Chunk Size
-  table, Auto hold plan (75). `motion.*`: motion per staged frame (75, pure). `roi.*`: ROI scan
-  and box math (pure). `cache.*`: keys, reads (mtime refresh), pending
+- `src/plugin.cpp`: the effect (params, layout, gate, preflight dialogs, Process, render, defaults,
+  Collect Logs, job and setup watchers). `run_plan.*` (decision 83): the planning, preflight checks, ROI,
+  staging rows and manifest, shared with the `ltxag-run` CLI (`cli/`). `chunk_plan.*`: planner, crossfade weights, Chunk Size
+  table, Auto hold plan (75). `motion.*`: motion per staged frame (75, pure). `roi.*`: ROI scan,
+  box math and the Follow path (pure; `ROI.md`). `cache.*`: keys, reads (mtime refresh), pending
   markers, purges, age+LRU sweep, stale staging sweep.
 - `src/transport.*`: staged frame files, written with `write()`, never mmap (no SIGBUS in Flame).
 - `src/process.*`: `posix_spawn` in its own process group with a cleaned env (strips `PYTHON*`,
@@ -42,16 +43,22 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
 
 - **37/52.** Layout follows Flame's rules (below). Tab 1, exactly 6 columns (user, 2026-12-05):
   Alpha Gen (Input Colour, Process, Status, Show Marker: 5 rows) | GPU Memory (Memory, Precision,
-  Unload GPU: 5; Memory defined first) | Chunking (Chunk Size, Merge: 4) | Motion (Frame Hold: 2) |
-  ROI (Alpha) (4) | Cache (5). So the Setup page's groups overflow to tab 2, which Flame names
+  Unload GPU: 5; Memory defined first) | Chunking (Chunk Size, Merge: 4) | Frames (group `grpMotion`, labelled "Frames" since 85: Frame
+  Hold, Reverse, Range In, Range Out: 5) |
+  ROI (Alpha) (5 with Follow Subject, 87) | Cache (5). So the Setup page's groups overflow to tab 2, which Flame names
   "Setup" after the 2nd OFX page: Advanced (VRAM Reserve, Save Default, the Version label
   "x.y.z (git hash)", so a Flame test shows which build is loaded: 3 rows) | Licence | Models |
   Support. Group ids `grpGpu` and `grpAdvanced` are new (`grpPerf` is gone, `grpMotion` kept);
-  param names unchanged. Layout in Flame UNVERIFIED since this change.
+  param names unchanged. Layout with 84/85/87 checked in Flame 2027.2 on the dev box (user, 2026-12-27: "UI looks good").
 - **41.** Plain string fields get a caption label above them ("Token used HH:MM, not stored").
 - **44.** Frames without a matte show a faint "no media"-style marker in the matte output: stripes
-  at 0.08, caption at 0.30 (PROCESSING / NOT CONNECTED / NOT SUPPORTED; "Show Marker" off gives
-  plain black), and, always drawn, SETUP REQUIRED / MATTE MISSING / FAILED / CANCELLED (59, 71).
+  at 0.08, caption at 0.30. **89 (user, 2026-12-27): Show Marker is off by default** and governs every
+  caption except SETUP REQUIRED (always drawn, both outputs, 59). Off: plain black matte, plain source on
+  the image output; failing frames (71 MATTE MISSING / FAILED / CANCELLED, 85 NOT PROCESSED, 88 PROCESSING)
+  still fail the render and keep their footer (user chose: keep failing). On: as before, the 71/85 failures
+  also on the image output. Before 89 SETUP REQUIRED was hidden with the marker off (a gap against 59).
+  Saved nodes that stored the old default keep the marker on; ones at the default switch off (UNVERIFIED
+  which Flame stores). Systest: `create_instance` (default), `gate`, `process` (MATTE MISSING with it off).
 - **46.** Paths logged as-is; Collect Logs asks users to review the bundle. **48.** Flame forces an
   RGBA output; alpha (Flame's matte output) carries the matte or marker.
 - **58.** **Image output = matte overlay:** source × (1 − 0.3·m) + magenta (1, 0, 1) × 0.3·m per RGB
@@ -67,6 +74,17 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   node); Purge Cache (node) clears it. A duplicate errors too: a copy shares every param, and a
   content record couldn't tell it from an upstream change (user chose the error). How Flame
   shows a failed render, and whether Batch Render stops: UNVERIFIED (test in Flame).
+- **88. A frame still processing fails the render** (PROPOSED, user 2026-12-27, issue #7). Flame keeps every
+  successful render in its own cache, so a PROCESSING marker served as a success stayed there: a Write File right
+  after the job (a production machine, 2026-12-11) wrote it for the frames the hook's refresh doesn't touch (it steps only the
+  current frame). People scrub a new matte and so ask again, but a re-render after an upstream change, a pipeline
+  or an MCP render may not (user). Now render draws the PROCESSING marker as before (Show Marker respected, image =
+  plain source), sets a warning-level footer and throws `kOfxStatFailed`. Flame test (probe build, the dev box,
+  2026-12-27, dummy worker, 40 frames): no frame kept, the viewer asked again every ~5 s, the result showed after
+  the job, the hook's refresh as before. 1.2.0 build, real model: a Write File started during the job stopped on
+  frame 1 ("Plugin rendering failed", nothing written); after the job it wrote all frames. UNVERIFIED: long jobs
+  (does Flame keep asking), playback, Batch Render, macOS. The hook (49) stays: it shows
+  the matte when the job ends without a step by hand. Systest `process` checks the failed status and the level.
 - **78. One Process at a time** (2026-11-16, Flame test on UHD: clicks queued behind the blocked UI
   thread, or delivered during the modal VRAM question, ran a second full `process()` while the first
   job held the GPU; the second job hit the busy worker and died). `process()` holds a process-wide
@@ -93,13 +111,18 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   only while its signature equals the current one (settings changes still miss), frame -> key ->
   matte, always used; a thumbnail difference above `kSourceChangedThreshold` (0.05, tunable, mean
   |diff| of cell means / (mean + floor 0.01); grain 0.014-0.038, other picture 0.15+) only sets the
-  footer "Source changed since Process" (WARN once per run). Missing file / frame outside the index:
-  PROCESSING and 71 as before. No index (old caches, Purge All): the exact lookup, unchanged. **Copies
+  footer "Source changed since Process" (WARN once per run). Missing file: PROCESSING and 71 as before;
+  a frame outside the index (the range or the clip grew, 85): NOT PROCESSED marker, render failed (as 71). No index (old caches, Purge All): the exact lookup, unchanged. **Copies
   keep referencing the same results; reprocessing a copy gives it its own run** (changes 71's duplicate
   error). Purge Cache (node) deletes by the index without fetching frames (the old fetch path remains
   as the fallback); purging one of two nodes sharing a run removes both's mattes. Indexes age out with
   the 30-day sweep (not in the 50 GB cap), Purge All removes them. UNVERIFIED in Flame and with
   Neat Video: whether its variation stays under 0.05 (DEBUG logs the difference per frame).
+- **86. Empty-chunk warning** (PROPOSED, 2026-12-26; job.py side in `worker/CLAUDE.md`): the watcher's Status
+  "Done: N frames, 1 empty chunk" (`emptyChunkCount`, run_plan.h); render shows job.py's `warning` as the
+  footer (warning level) on frames served from the node's current run index, when nothing else is to be said
+  (`runWarning`: `jobs/<run>.json`, re-read while running, then kept). UNVERIFIED in Flame: the footer text
+  length Flame shows.
 - **PROCESSING race (49):** the plugin writes the frames' pending markers itself (Flame's pid)
   just before launching; job.py rewrites them with its pid. Otherwise Flame's render right after
   the button press beat job.py (~50 ms) and showed NOT PROCESSED for the whole job. The plugin's
@@ -156,32 +179,30 @@ Part of the design notes (root `CLAUDE.md` has the overview and the decision ind
   thresholds). Log: motion median/max and the plan (`start+len@kx`), DEBUG motion per frame.
   System test `auto_hold`: 60 px jumps → 1x + 4x chunks; a slow clip → the Off plan. Thresholds
   from synthetic data only; OPEN: a tracked-camera case, real footage.
+- **84. Reverse** (PROPOSED, user 2026-12-26, issue #9): boolean `reverse` (a choice needs 2 rows; the column
+  also holds Range In / Out). Staged position s holds frame `stagedOffset(s, n, rev)` (run_plan.h): chunks,
+  contributions, motion (Auto hold) and the manifest's `frame_keys` in staged order; index and pending markers
+  in frame order, so render is unchanged. Key `|dir=rev` (Forward = the old key); manifest `reverse` only when
+  on. Fetch speed backwards in Flame UNVERIFIED. Systest `reverse`, CLI `--reverse`.
+- **85. Range In / Range Out** (PROPOSED, user 2026-12-26, issue #8: black outside, two int fields): counted
+  from 1 at the clip's first frame (= Flame's Batch frame when the Batch starts at 1: OFX time 0 = frame 1;
+  other start frames UNVERIFIED); 0 = from the start / to the end (no switch: no row left; new nodes as before).
+  `resolveRange` (run_plan.h) clamps; In after Out or after the clip = an error before anything is read. Only
+  the range is fetched, ROI-scanned, motion-analysed, staged and processed; the index (80) records it. Render:
+  outside the current range = black matte (image = plain source), a message-level footer; inside but outside
+  the run's index (range grew) = NOT PROCESSED marker on both outputs and a failed render, as 71 (user,
+  2026-12-26: a marker frame must not be written or cached as a result); narrowing needs no Process. Flame 2027.2
+  (2026-12-27): a Write File with frames outside the range wrote them black; after widening without Process it
+  stopped on frame 1, nothing written. Not in the key
+  (like Chunk Size). Another range = a new run using only its mattes (older ones age out, not deleted).
+  Status / ROI field show "frames a-b" (may be cut at four-digit numbers). No CLI flag. Systest `range`.
 - **62.** Merge: **Smooth** (default) = crossfade weights shaped by smoothstep
   (`frameContributions(..., smooth)`), computed here; **Flow Warp** is done by job.py
   (`worker/CLAUDE.md`). Not in the cache key.
-- **63.** **ROI = the picture's own alpha** (user 2026-10-12; `roi.*`, `computeRoi`). A second
-  clip "ROI Matte" needed the General context (Flame then picked Filter, or every node had to be
-  re-created) and confused users, so: **no ROI input, Filter context only.** Behaviour:
-  - auto-detected at Process: an alpha that is opaque in every frame (nothing < 0.99, or RGB) = no
-    ROI; else the alpha is the matte. Empty matte (nothing above 0.05) = an error. An unrelated
-    varying alpha would be cropped: the `ROI` field ("Crop WxH" / "None (alpha opaque)") and the
-    log show it;
-  - box = **union over all frames** of pixels > 0.05, grown by **ROI Margin** (default 64, min 32),
-    to **≥ 512 px per side** (enlarged around the centre, no resampling), rounded up to **×32**,
-    slid inside the image;
-  - cropped while staging (model, estimate and staging all see the crop); manifest `width/height`
-    = crop, plus `full_width/full_height`, `roi`; job.py pastes each matte into a black full frame;
-  - **Black Out Outside ROI** (default off): staged source × its alpha in the source colour space;
-    no dilation (dilate upstream). Whether the model likes it: UNVERIFIED (A/B pending);
-  - **Multiply Result by ROI** (default off): result × source alpha **at render time**
-    (`applyRoiLimit`), toggles without reprocessing;
-  - cache key `|roi=x,y,w,h,k<mask>` from the hidden `roiState` written at Process (active, box,
-    mask, settings `m<margin>k<mask>`); no ROI = the old key. Settings changed since, or nothing
-    processed and the alpha is a matte: `|roi=unprocessed` (NOT PROCESSED). Changed alpha
-    *content* isn't detected: press Process again (README);
-  - Flame may not show param hints, so labels say what they do. UNVERIFIED: that a matte on the
-    node's matte socket arrives in the source alpha.
-- **Limits:** Process stages and reprocesses the **whole clip** (~12.5 MB per HD frame staged).
+- **ROI** (63 the alpha as ROI, Black Out, Multiply Result by ROI, the key; 87 Follow Subject): moved to
+  `ofx/ROI.md`.
+- **Limits:** Process stages and reprocesses the **whole clip** or its Range In / Out (85) (~12.5 MB per HD
+  frame staged).
 
 ## Preflight, the memory model and the Memory tiers (decisions 34, 56, 82)
 

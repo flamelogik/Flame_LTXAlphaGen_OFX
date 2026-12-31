@@ -473,16 +473,20 @@ OfxStatus message(void* handle, const char* type, const char*, const char* fmt, 
   va_end(ap);
   return s;
 }
-OfxStatus setPersistentMessage(void* handle, const char*, const char*, const char* fmt, ...) {
+OfxStatus setPersistentMessage(void* handle, const char* type, const char*, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   const std::string text = vformat(fmt, ap);
   va_end(ap);
-  if (Instance* inst = instanceOf(handle)) inst->persistent = text;
+  if (Instance* inst = instanceOf(handle)) {
+    inst->persistent = text;
+    const std::string t = type ? type : "";
+    inst->persistentLevel = t == kOfxMessageError ? "error" : t == kOfxMessageWarning ? "warning" : "message";
+  }
   return kOfxStatOK;
 }
 OfxStatus clearPersistentMessage(void* handle) {
-  if (Instance* inst = instanceOf(handle)) inst->persistent.clear();
+  if (Instance* inst = instanceOf(handle)) inst->persistent.clear(), inst->persistentLevel.clear();
   return kOfxStatOK;
 }
 OfxMessageSuiteV1 gMessageSuite = {message};

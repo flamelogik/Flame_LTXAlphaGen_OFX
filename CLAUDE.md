@@ -15,6 +15,7 @@ code** (decision 69):
 | `helper/CLAUDE.md` | Setup: runtime install, models, licence, lockfile, macOS Setup |
 | `flame_hook/CLAUDE.md` | the Flame Python hook (auto-refresh) and Flame's Python API |
 | `systest/README.md` | the system test (decision 67) |
+| `cli/CLAUDE.md` | `ltxag-run`, the headless command line (decision 83) |
 
 Claude Code loads a folder's `CLAUDE.md` when it touches a file in that folder. All design notes
 are plain files in the module folders, never in hidden folders (user: transparency).
@@ -122,13 +123,33 @@ only, BSD, `VENDORED.txt`). Plugin id `com.janklier.ltx.alphagen`, version from 
 
 - **82. PROPOSED (user, 2026-12-05): Memory tiers.** Memory dropdown Auto (default) / Fast (32 GB+) GPU-only / Balanced (16-32 GB) RAM offload fp8 / Low Memory (8-16 GB) RAM offload fp8; with offload the streaming wrapper is kept for the job and released for a chunk only when its decode would not fit next to it (retried once without it if refused). Auto picks from the estimates, host RAM and the clip; never silent for bf16 or Disk. Disk only as Low Memory's fallback when RAM is short and `offload_disk=1` / `LTXAG_OFFLOAD_DISK=1` (on in dev builds); never in the dropdown. The worker plans DiffVAE decode tiles for the native size only when upstream's 2x plan finds none (mattes that worked stay bit-identical). Preferences yield only when needed, per run: matte-neutral settings (Unload GPU, wrapper, offload mode, tile fallback) are overridden for one run when the plan fits only that way (logged, footer, param and Save Default untouched); settings that change the matte (precision, explicit Chunk Size, Frame Hold, Merge) are never overridden silently, the Yes/No offer asks. Host RAM is a hard stop (user, 2026-12-05): an offload run is refused, no question, when its RAM need exceeds what is available (the risk is the OOM killer or Flame, not a clean error as on the GPU); the worker sets oom_score_adj 1000 (Linux); the README section 'Running with little memory' documents the Disk flag as the last resort. Preflight dialogs use plain words (need vs free, what Yes and No do); the breakdown goes to the log. One question per Process (user, 2026-12-05): every preflight warning (Disk time, GPU may not fit, tier/precision offer) goes into a single Yes/No whose headline and last line state the question; the refusal is a separate error and wins; no second question after Yes to a switch. RAM kept for Flame in the host check: 0.25 GB for Low Memory (RAM and Disk), max(4 GB, 10 %) for Balanced. Dialogs: plain headline, one bullet per issue, the question and what Yes/No do as the last lines; "<mode> mode was chosen automatically: ..." after the headline when Auto chose a slower mode. Dialogs show no logic: what doesn't fit, what is needed, what is available at most, about 5 lines with the question and Yes/No last, " (simulated)" in the headline when the simulation is on; the refusal gives one hint ("Try setting Memory to Auto." for an explicit Fast/Balanced node, else the README or "Close other applications") and sets no footer (it showed as a second dialog); GPU warnings only when the need exceeds what is available by more than 0.5 GB. Debug simulation of a small GPU/RAM: `sim_vram_gb` / `sim_ram_gb`. CUDA only. Detail: `ofx/MEMORY.md`, `worker/MEMORY.md`.
 
+- **83. PROPOSED (user, 2026-12-25): `ltxag-run`, a headless command line** for callers outside Flame (a render-farm
+  style runner). C++, built from the plugin's own planning code (`ofx/src/run_plan.*`, shared with plugin.cpp; the
+  manifest stays byte-identical, `test_run_plan`), it stages an LTXA input and runs job.py `--events` in the
+  foreground, so a run gives the plugin's mattes for the same settings. Headless differences: no windows; where the
+  plugin asks Yes/No it refuses (exit 3); its own resident worker in `--state-dir`, always unloaded; no refresh marker;
+  nothing under $HOME (paths from flags, `--config`, `--state-dir`); SIGTERM = Cancel, exit 143. Installed in the bundle
+  at `Contents/Resources/bin/`, Linux only (the macOS bundle leaves it out, 2026-12-27). Contract and limits:
+  `cli/CLAUDE.md`. Real model on a Rocky 9 build verified (2026-12-25: matte error 0.0045, clean SIGTERM mid-denoise).
+
+- **84. PROPOSED (user, 2026-12-26, #9): Reverse** (boolean in the Frames column): the model sees the frames last to
+  first; key `|dir=rev`, Forward unchanged. **85. PROPOSED (user, 2026-12-26, #8): Range In / Range Out** (from 1 at the
+  clip's first frame, 0 = start/end): only the range is processed, black matte outside, a grown range shows NOT
+  PROCESSED; not in the key. **86. PROPOSED (2026-12-26): empty-chunk warning** (chunk max < 0.05: WARN, job status
+  `empty_chunks`, Status and footer name the chunk). Detail: `ofx/CLAUDE.md`, `worker/CLAUDE.md`.
+- **87. PROPOSED (user, 2026-12-26, #11): Follow Subject** (ROI column boolean): a fixed-size crop (largest per-frame
+  alpha box + margin, >= 512, x32) that moves with the alpha, centre smoothed over 9 frames, clamped inside the image
+  (the subject drifts at the edges); empty-alpha frames render black and gaps split the run into segments; Chunk Size
+  Auto = Quarter; an empty chunk is retried once at half length by job.py (`follow_retry=0` = off). Key
+  `|roi=follow<hash>,w,h,k`, Fixed unchanged. CLI `--roi-follow`; A/B `tools/follow_ab.py`. Detail: `ofx/ROI.md`.
+
 **In `ofx/CLAUDE.md`:** 11/19 Unload GPU param · 18/21 three-level defaults ·
 26/72 resolution limit (6K refused) · 30/61 chunks and Chunk Size · 36 disk cache ·
-37/52 layout · 38 licence + model gate · 41 caption labels · 44 markers · 46 paths logged as-is ·
+37/52 layout · 38 licence + model gate · 41 caption labels · 44/89 markers (Show Marker off by default) · 46 paths logged as-is ·
 48 RGBA output · 58 matte overlay · 59 SETUP REQUIRED on both
-outputs · 62 Merge (Smooth in C++) · 63 ROI = source alpha · 64/65 C++ platform layer and macOS
+outputs · 62 Merge (Smooth in C++) · 63/87 ROI (`ofx/ROI.md`) · 64/65 C++ platform layer and macOS
 memory · 68 effective precision (fp16) · 71 processed record: pass-through or failed render ·
-74 Frame Hold param, held chunks · 75 Auto hold (motion while staging, per-chunk plan) · 78 one Process at a time · 79 preparing window · 80 per-run matte index.
+74 Frame Hold param, held chunks · 84 Reverse · 85 Range In/Out · 75 Auto hold (motion while staging, per-chunk plan) · 78 one Process at a time · 79 preparing window · 80 per-run matte index · 88 a frame still processing fails the render (#7).
 
 **In `ofx/MEMORY.md`:** 12/32 VRAM reserve · 34 no silent downgrade · 56 preflight, memory warning and record · 82 Memory tiers, offload, Disk flag, simulation.
 
@@ -190,7 +211,7 @@ LTX licence terms (paid licence at ≥ USD 10M revenue; no separate legal read: 
   `CMAKE_OBJCXX_FLAGS`. A CLT update that leaves an SDK newer than its `ld` (2026-10-17: CLT 26.6,
   `xcrun` picked a leftover MacOSX27.0.sdk; "unknown architecture" in its `.tbd` files): pass
   `-DCMAKE_OSX_SYSROOT=<CLT>/SDKs/MacOSX.sdk`.
-- **Tests (ctest, 11, host-free):** `chunk_plan`, `roi`, `motion`, `prep_status`, `matte_index`, `worker_python` (padding, transport, job
+- **Tests (ctest, 14, host-free):** `run_plan`, `cli`, `chunk_plan`, `roi`, `motion`, `prep_status`, `matte_index`, `worker_python` (padding, transport, job
   incl. Tracker, VRAM CSV, refresh marker, ROI paste-back, flow merge, `test_morph`, the hook
   against a fake `flame` module, log, Setup models), `worker_roundtrip`, `cache`, `marker_log`,
   `vram_estimate`, `load_bundle`. Real model on a GPU machine: `tools/worker_smoke.py`,

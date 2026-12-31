@@ -157,6 +157,7 @@ struct Scene {
   AlphaMode alpha;
   double size = 1.0;  // < 1: a smaller subject that moves less (leaves room for an ROI crop)
   double jump = 0.0;  // > 0: in the second half the disc jumps this many px back and forth per frame
+  int emptyBefore = 0;  // AlphaMode::Roi: frames before this one have an empty alpha (Follow Subject, 87)
   // Disc of frame f: centre and radius (pixels, row 0 = top).
   void disc(int f, double& cx, double& cy, double& r) const {
     const double t = double(f) / std::max(1, n - 1);
@@ -190,7 +191,9 @@ struct Scene {
         const float fg[3] = {0.85f, 0.55f, 0.40f};
         float* p = &px[(size_t(y) * w + x) * 4];
         for (int k = 0; k < 3; ++k) p[k] = rgb[k] * (1 - a) + fg[k] * a;
-        p[3] = alpha == AlphaMode::Opaque ? 1.0f : alpha == AlphaMode::Empty ? 0.0f : roiAlpha(f, x, y);
+        p[3] = alpha == AlphaMode::Opaque                         ? 1.0f
+               : alpha == AlphaMode::Empty || f < emptyBefore ? 0.0f
+                                                                 : roiAlpha(f, x, y);
       }
   }
   FrameSource source() const {
@@ -386,6 +389,7 @@ struct Ctx {
       in->setBool("enforceGate", true);
       in->setDouble("simSeconds", 2.0);
     }
+    in->setBool("showMarker", true);  // the marker checks below; the off default (89) is tested on its own
     return in;
   }
 
@@ -409,7 +413,7 @@ const std::vector<std::string> kExpectedParams = {
     "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "mergeMode", "roiMargin",
     "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "simSeconds",
     "simulate", "simNeedGB", "pythonPath", "enforceGate", "autoRefresh", "useDummy", "initialized", "nodeId",
-    "refreshTick", "roiState", "version", "memoryTier", "offload"};
+    "refreshTick", "roiState", "version", "memoryTier", "offload", "reverse", "rangeIn", "rangeOut", "roiFollow"};
 
 void testDescribe(Ctx& c) {
   OfxPlugin* p = c.host->plugin();
@@ -475,6 +479,7 @@ void testCreate(Ctx& c) {
   Scene sc{320, 240, 9, AlphaMode::Opaque};
   auto in = c.host->createInstance(sc.w, sc.h, sc.n, sc.source());
   CHECK(in->getInt("initialized") == 1, "new node marked initialized");
+  CHECK(in->getInt("showMarker") == 0, "new node: Show Marker off (decision 89)");
   const std::string id = in->getString("nodeId");
   CHECK(id.size() == 8 && id.find_first_not_of("0123456789abcdef") == std::string::npos, "nodeId is 8 hex: " + id);
   CHECK(in->echoes > 0, "the host echoed the plugin's setValues");
@@ -538,6 +543,9 @@ void testGate(Ctx& c) {
     }
   CHECK(grey, "SETUP REQUIRED: image output = the marker (decision 59)");
   checkMarker(r, "SETUP REQUIRED");
+  in->setBool("showMarker", false);  // decision 89: SETUP REQUIRED shows with the marker off too
+  checkMarker(in->render(0), "SETUP REQUIRED with Show Marker off");
+  in->setBool("showMarker", true);
   CHECK(!in->enabled("process"), "Process disabled while the gate is closed");
   const size_t m = in->messages.size();
   in->press("process");
@@ -580,8 +588,13 @@ void testProcess(Ctx& c) {
   bool sawProcessing = false;
   Job j = runJob(*in, c.jobTimeout(), [&](Job&) {
     if (!sawProcessing) {
-      in->render(10);  // Flame renders right after the button press (decision 49)
+      const Rendered r = in->render(10);  // Flame renders right after the button press (decision 49)
       sawProcessing = contains(in->persistent, "Processing: this frame is not ready");
+      // Decision 88: the frame fails, so the host keeps no PROCESSING frame; the footer stays a warning.
+      if (sawProcessing) {
+        CHECK(r.status == kOfxStatFailed, "PROCESSING fails the render: status " + std::to_string(r.status));
+        CHECK(in->persistentLevel != "error", "PROCESSING footer is not an error: " + in->persistentLevel);
+      }
     }
   });
   REQUIRE(j.state == "done", "job state " + j.state + " " + j.message);
@@ -648,8 +661,22 @@ void testProcess(Ctx& c) {
   CHECK(in->getString("cacheInfo") == "0.0 GB used", "purge all: " + in->getString("cacheInfo"));
   checkFailed(in->render(5), "processed node, cache gone");
   CHECK(contains(in->persistent, "Matte missing"), "footer: " + in->persistent);
-  in->setBool("showMarker", false);
-  checkFailed(in->render(5), "Show Marker off does not hide MATTE MISSING");
+  in->setBool("showMarker", false);  // decision 89: no marker, but the render still fails, footer kept
+  {
+    const Rendered r = in->render(5);
+    CHECK(r.status == kOfxStatFailed, "Show Marker off: MATTE MISSING still fails the render");
+    CHECK(alphaStats(r).max == 0.0f, "Show Marker off: the matte output is black");
+    CHECK(contains(in->persistent, "Matte missing") && in->persistentLevel == "error",
+          "Show Marker off: error footer kept: " + in->persistent);
+    std::vector<float> src(size_t(sc.w) * sc.h * 4);
+    sc.frame(5, src);
+    float worst = 0;
+    for (int y = 0; y < r.h; ++y)
+      for (int x = 0; x < r.w; ++x)
+        for (int k = 0; k < 3; ++k)
+          worst = std::max(worst, std::fabs(r.px(x, y)[k] - src[(size_t(y) * sc.w + x) * 4 + k]));
+    CHECK(worst < 1e-6f, "Show Marker off: image output = the plain source, error " + std::to_string(worst));
+  }
   in->setBool("showMarker", true);
   // Purge Cache (this node) resets it to never processed: pass-through.
   in->press("purgeCache");
@@ -698,6 +725,172 @@ void testAutoHold(Ctx& c) {
   note(line);
   CHECK(jsonField(j.json, "chunks") == "2" && !contains(line, "@2x") && !contains(line, "@4x"),
         "slow clip: the Off plan (2 chunks at 1x): " + line);
+  checkClean(*in2);
+}
+
+// Decision 84: Reverse stages the clip last to first. Every frame still gets its own matte (the dummy's
+// matte is the frame's luminance, so a key landing under another frame shows), the progress counts down,
+// Reverse is part of the key (Forward mattes miss), and Auto hold plans on the order the model sees: the
+// fast half of the clip comes first.
+void testReverse(Ctx& c) {
+  c.readyConfig();
+  Scene sc{320, 240, 50, AlphaMode::Opaque};
+  auto in = c.node(sc);
+  c.readyConfig(in.get());
+  in->setInt("chunkSize", 3);  // Quarter: 2 chunks
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "forward job " + j.state + " " + j.message);
+  in->setBool("reverse", true);
+  checkFailed(in->render(5), "Reverse on a node processed forward");
+  CHECK(contains(in->persistent, "Matte missing"), "Reverse misses the forward cache: " + in->persistent);
+  j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "reverse job " + j.state + " " + j.message);
+  CHECK(jsonField(j.json, "chunks") == "2", "two chunks: " + jsonField(j.json, "chunks"));
+  CHECK(contains(fakeProgress(), "Chunk 1/2 · frames 50–"), "progress counts down from the last frame");
+  float worst = 0;
+  for (int f = 0; f < sc.n; ++f) {
+    const Rendered r = in->render(f);
+    CHECK(in->persistent.empty(), "reverse frame " + std::to_string(f) + " footer: " + in->persistent);
+    worst = std::max(worst, checkMatte(r, sc, f, [](const float* s, int, int) { return luma(s); }, 4e-3f,
+                                       "reverse frame " + std::to_string(f)));
+  }
+  note("reverse: 50 frames, worst matte error " + std::to_string(worst));
+  in->setBool("reverse", false);
+  in->render(5);
+  CHECK(in->persistent.empty(), "forward again: the forward run's mattes still hit: " + in->persistent);
+  checkClean(*in);
+
+  const std::string logPath = home() + "/.cache/ltx-alphagen/logs/ltx-alphagen.log";
+  Scene fast{320, 240, 50, AlphaMode::Opaque};
+  fast.jump = 60.0;  // fast motion in the clip's second half
+  auto in2 = c.node(fast);
+  in2->setInt("chunkSize", 3);
+  in2->setInt("frameHold", 1);  // Auto
+  in2->setBool("reverse", true);
+  j = runJob(*in2, c.jobTimeout());
+  REQUIRE(j.state == "done", "reverse auto hold job " + j.state + " " + j.message);
+  const std::string log = readFile(logPath);
+  const size_t pos = log.rfind("auto hold: motion px/frame");
+  const std::string line = pos == std::string::npos ? std::string() : log.substr(pos, log.find('\n', pos) - pos);
+  note(line);
+  const size_t first = line.find("chunk(s) ");
+  const std::string plan = first == std::string::npos ? std::string() : line.substr(first + 9);
+  CHECK(plan.rfind("0+", 0) == 0 && plan.find("@4x") < plan.find("@1x"),
+        "reverse: the fast (held) chunk first, then 1x: " + line);
+  for (int f : {0, 20, 30, 49})
+    checkMatte(in2->render(f), fast, f, [](const float* s, int, int) { return luma(s); }, 4e-3f,
+               "reverse auto hold frame " + std::to_string(f));
+  checkClean(*in2);
+}
+
+// Decision 85: Range In / Out (counted from 1 at the clip's first frame). Process reads only the range's
+// frames; frames outside get a black matte (the plain source on the image output, render OK, a note);
+// frames the range gained since Process show NOT PROCESSED and fail the render (as 71); a narrower range needs no Process;
+// an empty range is an error. With Reverse the range runs last to first.
+void testRange(Ctx& c) {
+  c.readyConfig();
+  Scene sc{320, 240, 50, AlphaMode::Opaque};
+  auto fetched = std::make_shared<std::set<int>>();
+  auto in = c.node(sc, [sc, fetched](int f, int, int, std::vector<float>& px) {
+    fetched->insert(f);
+    sc.frame(f, px);
+  });
+  c.readyConfig(in.get());
+  auto lumaOf = [](const float* s, int, int) { return luma(s); };
+  auto black = [](const float*, int, int) { return 0.0f; };
+  in->setInt("rangeIn", 11);  // frames 11-40 = OFX times 10-39
+  in->setInt("rangeOut", 40);
+  fetched->clear();
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "range job " + j.state + " " + j.message);
+  CHECK(jsonField(j.json, "frames_done") == "30", "30 frames processed: " + jsonField(j.json, "frames_done"));
+  CHECK(!fetched->empty() && *fetched->begin() == 10 && *fetched->rbegin() == 39,
+        "Process fetched only the range: " + std::to_string(fetched->empty() ? -1 : *fetched->begin()) + "-" +
+            std::to_string(fetched->empty() ? -1 : *fetched->rbegin()));
+  CHECK(contains(in->getString("roiInfo"), "frames 11-40"), "ROI field names the range: " + in->getString("roiInfo"));
+  CHECK(contains(fakeProgress(), "frames 11–40 of 30"), "progress uses the range's frame numbers");
+  for (int f : {10, 25, 39}) {
+    checkMatte(in->render(f), sc, f, lumaOf, 4e-3f, "in range t=" + std::to_string(f));
+    CHECK(in->persistent.empty(), "in range footer: " + in->persistent);
+  }
+  for (int f : {0, 9, 40, 49}) {
+    checkMatte(in->render(f), sc, f, black, 0.0f, "outside the range t=" + std::to_string(f));
+    CHECK(contains(in->persistent, "Outside Range"), "outside the range footer: " + in->persistent);
+  }
+  // The range grows: the new frames were never processed (the marker on both outputs, a failed render).
+  in->setInt("rangeIn", 1);
+  checkFailed(in->render(5), "a frame the range gained");
+  CHECK(contains(in->persistent, "Not processed"), "gained frame footer: " + in->persistent);
+  checkMatte(in->render(20), sc, 20, lumaOf, 4e-3f, "still processed t=20");
+  // A narrower range needs no Process.
+  in->setInt("rangeIn", 21);
+  checkMatte(in->render(15), sc, 15, black, 0.0f, "narrowed away t=15");
+  checkMatte(in->render(30), sc, 30, lumaOf, 4e-3f, "narrowed, kept t=30");
+  checkClean(*in);
+  // Empty ranges are refused before anything is read.
+  for (auto io : {std::make_pair(45, 40), std::make_pair(60, 0)}) {
+    in->setInt("rangeIn", io.first);
+    in->setInt("rangeOut", io.second);
+    const size_t m = in->messages.size();
+    fetched->clear();
+    in->press("process");
+    CHECK(in->messages.size() == m + 1 && contains(in->messages.back().text, "Range In"),
+          "empty range " + std::to_string(io.first) + "-" + std::to_string(io.second) + " refused: " +
+              (in->messages.size() > m ? in->messages.back().text : std::string("no message")));
+    CHECK(fetched->empty(), "nothing fetched for an empty range");
+  }
+  // Reverse within a range: the range's last frame first; each frame keeps its own matte.
+  in->setInt("rangeIn", 31);
+  in->setInt("rangeOut", 0);  // to the end: frames 31-50
+  in->setBool("reverse", true);
+  j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "reverse range job " + j.state + " " + j.message);
+  CHECK(contains(fakeProgress(), "frames 50–31 of 20"), "reverse range counts down from frame 50");
+  for (int f : {30, 40, 49}) checkMatte(in->render(f), sc, f, lumaOf, 4e-3f, "reverse range t=" + std::to_string(f));
+  checkMatte(in->render(29), sc, 29, black, 0.0f, "before the reverse range t=29");
+  checkClean(*in);
+}
+
+// Decision 86: a chunk that comes back empty (the dummy's matte of black frames) is named in the Status and
+// the footer, in frame numbers as the user sees them; the job is still done and the mattes are used.
+void testEmptyChunk(Ctx& c) {
+  c.readyConfig();
+  Scene sc{320, 240, 50, AlphaMode::Opaque};
+  auto in = c.node(sc, [sc](int f, int, int, std::vector<float>& px) {
+    sc.frame(f, px);
+    if (f >= 17)  // Quarter: chunks [0, 33] and [17, 33]: the second sees only black
+      for (size_t i = 0; i < px.size(); ++i)
+        if (i % 4 != 3) px[i] = 0.0f;
+  });
+  c.readyConfig(in.get());
+  in->setInt("chunkSize", 3);
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "job " + j.state + " " + j.message);
+  CHECK(contains(in->getString("status"), "Done: 50 frames, 1 empty chunk"), "status: " + in->getString("status"));
+  for (int f : {5, 40}) {
+    const Rendered r = in->render(f);
+    CHECK(r.status == kOfxStatOK, "render ok t=" + std::to_string(f));
+    CHECK(contains(in->persistent, "Chunk 2 (frames 18-50) came back empty: try a shorter Chunk Size"),
+          "footer t=" + std::to_string(f) + ": " + in->persistent);
+  }
+  checkMatte(in->render(5), sc, 5, [](const float* s, int, int) { return luma(s); }, 4e-3f, "chunk 1 matte t=5");
+  // Reprocessed with Reverse and a range: the numbers follow (frames 11-50, the black ones come first).
+  in->setInt("rangeIn", 11);
+  in->setBool("reverse", true);
+  j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "reverse job " + j.state + " " + j.message);
+  in->render(45);
+  CHECK(contains(in->persistent, "Chunk 1 (frames 18-50) came back empty") &&
+            contains(in->persistent, "or Reverse off."),
+        "reverse footer: " + in->persistent);
+  // Not every chunk empty: a normal clip leaves no warning.
+  auto in2 = c.node(sc);
+  in2->setInt("chunkSize", 3);
+  j = runJob(*in2, c.jobTimeout());
+  REQUIRE(j.state == "done", "normal job " + j.state + " " + j.message);
+  in2->render(40);
+  CHECK(in2->persistent.empty(), "no warning: " + in2->persistent);
+  CHECK(in2->getString("status") == "Done: 50 frames", "status: " + in2->getString("status"));
   checkClean(*in2);
 }
 
@@ -853,6 +1046,55 @@ void testRoi(Ctx& c) {
   auto e = c.node(empty);
   j = runJob(*e, c.jobTimeout());
   CHECK(j.state == "none" && contains(j.message, "source alpha is empty"), "empty alpha refused: " + j.message);
+}
+
+// Decision 87: Follow Subject. A disc panning across a wide frame, its alpha empty on the first frames: a
+// 512-wide crop moves with it (each frame's matte = the dummy's luma inside its own crop, black outside), the
+// empty frames are not processed and render black with a note, Auto chunks are Quarter, the key changes.
+void testFollow(Ctx& c) {
+  c.readyConfig();
+  Scene sc{1600, 400, 40, AlphaMode::Roi, 0.5};
+  sc.emptyBefore = 5;
+  auto in = c.node(sc);
+  c.readyConfig(in.get());
+  in->setBool("roiFollow", true);
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done", "follow job " + j.state + " " + j.message);
+  CHECK(jsonField(j.json, "frames_done") == "35", "35 frames processed: " + jsonField(j.json, "frames_done"));
+  CHECK(in->getString("roiInfo") == "Follow 512x400, 5 empty", "ROI field: " + in->getString("roiInfo"));
+  CHECK(in->getString("roiState").rfind("2,", 0) == 0, "roiState records a follow crop: " + in->getString("roiState"));
+  const std::string log = readFile(home() + "/.cache/ltx-alphagen/logs/ltx-alphagen.log");
+  CHECK(contains(log, "follow subject: Chunk Size Auto takes Quarter"), "Auto chunks are Quarter");
+  CHECK(contains(log, "follow subject: 35 of 40 frames staged in 1 segment(s); empty-chunk retry on"), "follow log");
+  int lastX = -1;
+  for (int f : {5, 12, 22, 39}) {
+    const Rendered r = in->render(f);
+    int x0 = r.w, x1 = -1, y0 = r.h, y1 = -1;  // the crop = where the matte is not 0 (the background has luma)
+    for (int y = 0; y < r.h; ++y)
+      for (int x = 0; x < r.w; ++x)
+        if (r.px(x, y)[3] > 0.0f) x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+    CHECK(x1 - x0 + 1 == 512 && y0 == 0 && y1 == 399, "frame " + std::to_string(f) + " crop " + std::to_string(x0) +
+                                                           "-" + std::to_string(x1));
+    double cx, cy, rad;
+    sc.disc(f, cx, cy, rad);
+    CHECK(x0 <= cx - 1.4 * rad && x1 >= cx + 1.4 * rad, "frame " + std::to_string(f) + ": the ROI is inside its crop");
+    CHECK(x0 >= lastX, "the crop follows the pan");
+    lastX = x0;
+    checkMatte(r, sc, f, [&](const float* s, int x, int) { return x >= x0 && x <= x1 ? luma(s) : 0.0f; }, 4e-3f,
+               "follow frame " + std::to_string(f));
+    CHECK(in->persistent.empty(), "follow frame footer: " + in->persistent);
+  }
+  CHECK(lastX > 0, "the crop moved");
+  for (int f : {0, 4}) {
+    checkMatte(in->render(f), sc, f, [](const float*, int, int) { return 0.0f; }, 0.0f,
+               "empty alpha t=" + std::to_string(f));
+    CHECK(contains(in->persistent, "Empty alpha"), "empty alpha footer: " + in->persistent);
+  }
+  // Follow Subject is part of the key: switched off, the follow mattes no longer count.
+  in->setBool("roiFollow", false);
+  checkFailed(in->render(20), "Follow Subject switched off");
+  in->setBool("roiFollow", true);
+  checkClean(*in);
 }
 
 void testCancel(Ctx& c) {
@@ -1582,8 +1824,9 @@ int main(int argc, char** argv) {
   const std::vector<Test> fast = {
       {"describe", testDescribe},     {"create_instance", testCreate},   {"colour_migration", testColourMigration},   {"gate", testGate},
       {"not_processed", testNotProcessed}, {"process_chunks_merge_purge", testProcess},
-      {"auto_hold", testAutoHold},    {"source_changed", testSourceChanged},
-      {"roi", testRoi},               {"cancel", testCancel},            {"failures", testFailures},
+      {"auto_hold", testAutoHold},    {"reverse", testReverse},          {"range", testRange},              {"empty_chunk", testEmptyChunk},
+      {"source_changed", testSourceChanged},
+      {"roi", testRoi},               {"follow", testFollow},            {"cancel", testCancel},            {"failures", testFailures},
       {"too_large", testTooLarge},    {"memory_warning", testMemoryWarning}, {"prep_window", testPrepWindow},
       {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8}, {"memory_tiers", testMemoryTiers},
       {"collect_logs", testCollectLogs}};

@@ -49,7 +49,8 @@ def clear_pending(root: str, keys) -> None:
 
 def write_status(root: str, job_id: str, state: str, message: str = "", **progress) -> None:
     """state: running | done | failed | cancelled. Extra fields: chunks_done, chunks,
-    frames_done, frames. Read by the plugin (ofx/src/plugin.cpp jsonField)."""
+    frames_done, frames; empty_chunks and warning when a chunk came back empty (decision 86).
+    Read by the plugin (ofx/src/plugin.cpp jsonField)."""
     d = os.path.join(root, "jobs")
     os.makedirs(d, exist_ok=True)
     tmp = os.path.join(d, f".{job_id}.tmp")

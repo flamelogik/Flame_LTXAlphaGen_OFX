@@ -49,6 +49,7 @@
 #include "prep_status.h"
 #include "process.h"
 #include "roi.h"
+#include "run_plan.h"
 #include "transport.h"
 #include "user_config.h"
 #include "vram_estimate.h"
@@ -78,8 +79,6 @@ constexpr const char* kPluginLabel = "LTX Alpha Gen";
 constexpr const char* kModelVersion = "ltx2.5-alphagen0.9-recipe1";
 constexpr const char* kDummyVersion = "dummy-0.3";
 
-// Decision 34(a): bf16 is the built-in default only if a full HD chunk fits (vram_estimate.h).
-constexpr int kDefaultCheckW = 1920, kDefaultCheckH = 1080, kDefaultCheckFrames = 145;
 // Decision 72: Process refuses a crop whose long side reaches this (every 6K-class format;
 // 3840x2176 is measured to work, 6144x3264 fails in the LTX decoder).
 constexpr int kMaxLongSide = 6000;
@@ -105,7 +104,6 @@ const char* const kMergeNames[] = {"Smooth", "Flow Warp"};
 // picks 1/2/4 per chunk from the measured motion. Setups store the index: 8x stays last.
 const char* const kFrameHoldNames[] = {"Off", "Auto", "2x", "4x", "8x"};
 const int kFrameHolds[] = {1, 0, 2, 4, 8};
-constexpr int kAutoMaxHold = 4;
 
 // Params. Column (group) in brackets; see ofx/CLAUDE.md 37/52.
 // [Alpha Gen]
@@ -136,6 +134,9 @@ constexpr const char* kPChunkSize = "chunkSize";
 constexpr const char* kPMerge = "mergeMode";
 // [Motion]
 constexpr const char* kPFrameHold = "frameHold";
+constexpr const char* kPReverse = "reverse";  // decision 84
+constexpr const char* kPRangeIn = "rangeIn";    // decision 85
+constexpr const char* kPRangeOut = "rangeOut";
 // [GPU Memory]
 constexpr const char* kPMemory = "memoryTier";  // decision 82: Auto / Fast / Balanced / Low Memory (offload.h)
 // [ROI]
@@ -143,6 +144,7 @@ constexpr const char* kPRoiMargin = "roiMargin";
 constexpr const char* kPRoiMask = "roiMaskOutside";
 constexpr const char* kPRoiLimit = "roiLimit";
 constexpr const char* kPRoiInfo = "roiInfo";
+constexpr const char* kPRoiFollow = "roiFollow";  // decision 87: Follow Subject (a boolean: no row for a choice)
 // [Cache] — per user, except Purge Cache (this node).
 constexpr const char* kPCacheDir = "cacheDir";
 constexpr const char* kPCacheInfo = "cacheInfo";
@@ -201,12 +203,6 @@ std::string fmtGB(double v) {
   return b;
 }
 
-uint64_t fnv(const std::string& s) {
-  uint64_t h = 1469598103934665603ULL;
-  for (unsigned char c : s) h = (h ^ c) * 1099511628211ULL;
-  return h;
-}
-
 std::string randomId() {
   std::random_device rd;
   char b[9];
@@ -214,32 +210,9 @@ std::string randomId() {
   return b;
 }
 
-// Value of "key" in the job status JSON written by Python's json.dump.
-std::string jsonField(const std::string& j, const std::string& key) {
-  const std::string k = "\"" + key + "\": ";
-  const auto p = j.find(k);
-  if (p == std::string::npos) return "";
-  const size_t b = p + k.size();
-  if (b < j.size() && j[b] == '"') return j.substr(b + 1, j.find('"', b + 1) - b - 1);
-  const auto e = j.find_first_of(",}", b);
-  return j.substr(b, e - b);
-}
-
-std::string readFile(const std::string& path) {
-  std::ifstream in(path);
-  std::stringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
-
 // Licence text shown by "View Licence"; its hash is stored on acceptance (decision 38).
 std::string licencePath() { return resourcesDir() + "/licence.txt"; }
-std::string licenceHash() {
-  char b[17];
-  std::snprintf(b, sizeof b, "%016llx",
-                static_cast<unsigned long long>(fnv(readFile(licencePath()))));
-  return b;
-}
+std::string licenceHash() { return licenceHashOf(licencePath()); }
 
 struct SetupState {
   bool licenceAccepted = false;
@@ -259,14 +232,8 @@ SetupState setupState() {
   return s;
 }
 
-// Built-in defaults, overridden by the user config (decisions 21, 31, 32, 34).
-struct Defaults {
-  int precision = 0;
-  double headroomGB = 0.0;
-  bool unload = true;
-  MemoryTier memory = MemoryTier::Auto;  // decision 82
-  std::string source;
-};
+// Built-in defaults, overridden by the user config (decisions 21, 31, 32, 34): runDefaults (run_plan.h).
+using Defaults = RunDefaults;
 
 // Apple Silicon runs the model on PyTorch-MPS (decision 65): bf16 only (MPS has no fp8 dtype)
 // and its own memory model (vram_estimate.h).
@@ -280,11 +247,7 @@ constexpr bool kMps = false;
 // there), the Precision choice "bf16" runs as "fp16": same matte (mean difference 0.0002), its
 // own cache entries and worker. The dropdown itself stays bf16 / fp8.
 std::string effectivePrecision(int prec) {
-  if (kMps && prec == 0) {
-    const UserConfig cfg = loadUserConfig();
-    if (cfg.count("transformer_fp16") && cfg.at("transformer_fp16") == "1") return "fp16";
-  }
-  return kPrecisions[prec];
+  return kMps && prec == 0 ? effectivePrecisionName(false, loadUserConfig(), true) : kPrecisions[prec];
 }
 
 // Decision 82 diagnostics: $LTXAG_SIM_VRAM_GB / $LTXAG_SIM_RAM_GB, else the user-config keys
@@ -295,25 +258,7 @@ double simRamGB() { return simSetting("LTXAG_SIM_RAM_GB", loadUserConfig(), "sim
 VramInfo vramView() { return simulateVram(queryVram(), simVramGB()); }
 HostRam ramView() { return simulateRam(queryHostRam(), simRamGB()); }
 
-Defaults computeDefaults() {
-  Defaults d;
-  const VramInfo v = vramView();
-  d.headroomGB = v.ok ? std::round(v.freeGB * 0.05 * 10.0) / 10.0 : 2.0;
-  const double bf16Need =
-      estimateVramNeed(false, kDefaultCheckW, kDefaultCheckH, kDefaultCheckFrames, false, kMps).gb;
-  d.precision = (!kMps && v.ok && v.freeGB - d.headroomGB < bf16Need) ? 1 : 0;
-  std::string src = v.ok ? "built-in (free " + fmtGB(v.freeGB) + " of " + fmtGB(v.totalGB) + " GB)"
-                         : "built-in (GPU memory unavailable)";
-  const UserConfig cfg = loadUserConfig();
-  if (cfg.count("precision")) d.precision = cfg.at("precision") == "fp8" ? 1 : 0;
-  if (cfg.count("headroom_gb")) d.headroomGB = std::atof(cfg.at("headroom_gb").c_str());
-  if (cfg.count("unload")) d.unload = cfg.at("unload") == "1";
-  if (cfg.count("memory")) d.memory = memoryTierFromKey(cfg.at("memory"));
-  if (cfg.count("precision") || cfg.count("headroom_gb") || cfg.count("unload") || cfg.count("memory"))
-    src += " + user config";
-  d.source = src;
-  return d;
-}
+Defaults computeDefaults() { return runDefaults(vramView(), loadUserConfig(), kMps); }
 
 uint64_t hashImage(const OFX::Image& img) {
   const OfxRectI b = img.getBounds();
@@ -341,15 +286,6 @@ std::vector<float> imageThumb(const OFX::Image& img) {
   return sourceThumb(b.x2 - b.x1, b.y2 - b.y1, componentsOf(img), [&](int y) {
     return static_cast<const float*>(img.getPixelAddress(b.x1, b.y1 + y));
   });
-}
-
-std::string jsonStr(const std::string& s) {
-  std::string o = "\"";
-  for (char c : s) {
-    if (c == '"' || c == '\\') o += '\\';
-    o += c;
-  }
-  return o + "\"";
 }
 
 // OpenFX 1.5 colour properties through the raw property suite (the 1.4 Support library has no
@@ -380,14 +316,16 @@ struct RoiState {
   bool active = false;   // the source alpha was a matte: the model saw `box` only
   RoiBox box{0, 0, 0, 0};
   bool mask = false;     // Black Out Outside ROI was on
+  bool follow = false;   // decision 87: a moving crop of box.w x box.h (box.x, box.y unused: 0)
+  int path = 0;          // its followHash (run_plan.h), stored in place of box.x ("2,<path>,0,w,h,k;...")
   std::string settings;  // roiSettings() at that time; a mismatch means "reprocess"
   std::string run;       // decision 80: the run whose matte index render uses ("" = none)
 };
 
 std::string formatRoiState(const RoiState& r) {
   char b[160];
-  std::snprintf(b, sizeof b, "%d,%d,%d,%d,%d,%d;%s", int(r.active), r.box.x, r.box.y, r.box.w,
-                r.box.h, int(r.mask), r.settings.c_str());
+  std::snprintf(b, sizeof b, "%d,%d,%d,%d,%d,%d;%s", r.follow ? 2 : int(r.active), r.follow ? r.path : r.box.x,
+                r.follow ? 0 : r.box.y, r.box.w, r.box.h, int(r.mask), r.settings.c_str());
   return r.run.empty() ? std::string(b) : b + (";" + r.run);
 }
 
@@ -400,6 +338,7 @@ RoiState parseRoiState(const std::string& v) {
                   &k, set, run) >= 7) {
     r.valid = true;
     r.active = a != 0;
+    if (a == 2) r.follow = true, r.path = r.box.x, r.box.x = r.box.y = 0;  // decision 87
     r.mask = k != 0;
     r.settings = set;
     r.run = run;
@@ -421,6 +360,20 @@ bool alphaVaries(const OFX::Image& img) {
   return false;
 }
 
+// Decision 87: true if the image has an alpha and nothing in it above the ROI threshold (Follow Subject
+// skips such frames; they render black).
+bool alphaEmpty(const OFX::Image& img) {
+  if (img.getPixelComponents() != OFX::ePixelComponentRGBA || img.getPixelDepth() != OFX::eBitDepthFloat)
+    return false;
+  const OfxRectI b = img.getBounds();
+  for (int y = b.y1; y < b.y2; ++y) {
+    const auto* p = static_cast<const float*>(img.getPixelAddress(b.x1, y));
+    for (int x = 0; x < b.x2 - b.x1; ++x)
+      if (p[size_t(x) * 4 + 3] > kRoiThreshold) return false;
+  }
+  return true;
+}
+
 int componentsOf(const OFX::Image& img) {
   switch (img.getPixelComponents()) {
     case OFX::ePixelComponentRGBA: return 4;
@@ -438,6 +391,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
     dst_ = fetchClip(kOfxImageEffectOutputClipName);
     chunkSize_ = fetchChoiceParam(kPChunkSize);
     frameHold_ = fetchChoiceParam(kPFrameHold);
+    reverse_ = fetchBooleanParam(kPReverse);
+    rangeIn_ = fetchIntParam(kPRangeIn);
+    rangeOut_ = fetchIntParam(kPRangeOut);
     memory_ = fetchChoiceParam(kPMemory);
     legacyOffload_ = fetchChoiceParam(kPOffload);
     merge_ = fetchChoiceParam(kPMerge);
@@ -446,6 +402,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     roiLimit_ = fetchBooleanParam(kPRoiLimit);
     roiState_ = fetchStringParam(kPRoiState);
     roiInfo_ = fetchStringParam(kPRoiInfo);
+    roiFollow_ = fetchBooleanParam(kPRoiFollow);
     colourMode_ = fetchChoiceParam(kPColourMode);
     legacyColour_ = fetchChoiceParam(kPColour);
     status_ = fetchStringParam(kPStatus);
@@ -638,7 +595,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
     std::vector<float> matte;
     std::string message, caption;
     bool passThrough = false;  // never processed: source + white matte (decision 71)
+    bool note = false;         // the message is a note, not a warning (outside the range, 85)
+    bool runWarningApplies = false;  // a matte of the node's current run: its job's warning shows (86)
     bool failRender = false;   // processed, but no matte: loud marker, then fail the render
+    // Decision 88: a frame still processing fails too, so Flame keeps no PROCESSING frame in its own cache
+    // (a write right after the job, with no scrub, took it from there, 2026-12-11). Drawn as before.
+    bool failProcessing = false;
     const OfxRectI db = out->getBounds();
     OfxRectI sb = db;
     std::unique_ptr<OFX::Image> src;
@@ -687,9 +649,32 @@ class AlphaGenEffect : public OFX::ImageEffect {
           frame = int(std::lround(args.time)) - idx->first;
           if (frame >= 0 && frame < idx->count()) key = idx->keys[size_t(frame)];
         }
+        // Decision 85: frames outside Range In / Out get a black matte, processed or not. An empty range
+        // (Process refuses it) counts as no range here.
+        FrameRange fr;
+        std::string rangeErr;
+        const int clipFirst = int(std::lround(src_->getFrameRange().min));
+        const int rel = int(std::lround(args.time)) - clipFirst;
+        const bool outside = frameRange(fr, rangeErr) && fr.set && (rel < fr.first || rel >= fr.first + fr.n);
         std::vector<uint16_t> half;
         double diff = -1.0;
-        if (!key.empty() && readMatte(cacheRoot(), key, w, h, half)) {
+        // Decision 87: a frame Follow Subject skipped (empty alpha at Process: the index says so; without an
+        // index, the frame's alpha now) is black too.
+        bool emptyAlpha = key == emptyAlphaKey();
+        if (!outside && !emptyAlpha && !idx) {
+          const RoiState st = currentRoiState();
+          emptyAlpha = st.valid && st.follow && alphaEmpty(*src);
+        }
+        if (outside) {
+          matte.assign(size_t(w) * h, 0.0f);
+          message = "Outside Range In / Out: black matte.";
+          note = true;
+        } else if (emptyAlpha) {
+          matte.assign(size_t(w) * h, 0.0f);
+          message = "Empty alpha on this frame (Follow Subject): black matte.";
+          note = true;
+        } else if (!key.empty() && readMatte(cacheRoot(), key, w, h, half)) {
+          runWarningApplies = idx != nullptr;
           matte.resize(half.size());
           halfToFloat(half.data(), matte.data(), matte.size());
           applyRoiLimit(*src, matte, w, h);
@@ -707,6 +692,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
         } else if (!key.empty() && isPending(cacheRoot(), key)) {
           message = "Processing: this frame is not ready yet.";
           caption = "PROCESSING";
+          failProcessing = true;
+        } else if (idx && (frame < 0 || frame >= idx->count())) {
+          // Decision 85: the range (or the clip) grew since Process; this frame was never processed. Fails
+          // the render like 71 (user, 2026-12-26): a marker frame must not be written or cached as a result.
+          message = "Not processed: this frame was outside the frames of the last Process. Press Process.";
+          caption = "NOT PROCESSED";
+          failRender = true;
         } else if (!processedBefore()) {
           message = "Not processed: press Process.";
           caption = "NOT PROCESSED";
@@ -731,20 +723,24 @@ class AlphaGenEffect : public OFX::ImageEffect {
           }
         }
         LOGD("render t=%g key=%s %s%s source difference %.4f", args.time, key.c_str(),
-             matte.empty() ? caption.c_str() : "cache hit", idx ? " (run index)" : "", diff);
+             outside ? "outside the range" : emptyAlpha ? "empty alpha (follow)" : matte.empty() ? caption.c_str() : "cache hit", idx ? " (run index)" : "",
+             diff);
       }
     }
 
     const int w = sb.x2 - sb.x1, h = sb.y2 - sb.y1;  // source frame size (the matte's size)
     const bool realMatte = !matte.empty();  // before drawMarker() fills it with the marker
+    // Decision 89: Show Marker (off by default) draws every caption except SETUP REQUIRED, which is always
+    // drawn (59). Off, a frame without a matte is plain black and its image output the plain source; a
+    // failing frame (71, 85, 88) still fails the render and keeps its footer.
+    bool marker = false;
+    showMarker_->getValue(marker);
     if (passThrough) {
       matte.assign(size_t(w) * h, 1.0f);
     } else if (matte.empty()) {
-      bool marker = true;
-      showMarker_->getValue(marker);
-      if (marker || failRender) drawMarker(matte, w, h, caption);
+      if (marker || setupRequired) drawMarker(matte, w, h, caption);
     }
-    const bool loud = setupRequired || failRender;  // the marker on the image output too
+    const bool loud = setupRequired || (failRender && marker);  // the marker on the image output too
     // Flame always gives an RGBA output and shows it as an image output plus a matte output
     // (decision 43 attempt failed). Decision 48: the alpha (Flame's matte output) carries the
     // matte or marker. Decision 58: the image is the source with the matte overlaid in magenta
@@ -793,17 +789,20 @@ class AlphaGenEffect : public OFX::ImageEffect {
         if (comps == 4) *px++ = v;
       }
     }
+    if (message.empty() && runWarningApplies) message = runWarning();  // decision 86: an empty chunk
     try {
       if (message.empty())  // a hit with a changed source has a message but no caption (80)
         clearPersistentMessage();
       else
-        setPersistentMessage(failRender ? OFX::Message::eMessageError : OFX::Message::eMessageWarning,
+        setPersistentMessage(failRender ? OFX::Message::eMessageError
+                             : note     ? OFX::Message::eMessageMessage
+                                        : OFX::Message::eMessageWarning,
                              "", message);
     } catch (const std::exception& e) {
       LOGW("render: persistent message FAILED: %s", e.what());
     }
-    if (failRender) {  // after filling the output, in case the host shows it anyway
-      LOGD("render t=%g: %s, failing the render (decision 71)", args.time, caption.c_str());
+    if (failRender || failProcessing) {  // after filling the output, in case the host shows it anyway
+      LOGD("render t=%g: %s, failing the render (decision %d)", args.time, caption.c_str(), failRender ? 71 : 88);
       OFX::throwSuiteStatusException(kOfxStatFailed);
     }
   }
@@ -845,14 +844,17 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
   // Scans the source's alpha over the whole clip (main thread, like the staging fetch). If the
   // alpha is opaque in every frame there is no ROI and the model sees the whole frame; else the
-  // crop box is the union of the matte, grown by the margin (roi.h).
-  bool computeRoi(int first, int n, int W, int H, RoiState& out, std::string& err) {
+  // crop box is the union of the matte, grown by the margin (roi.h). Follow Subject (87): a crop of one size
+  // that moves with the alpha (`path`, per frame of the run; empty frames are not staged).
+  bool computeRoi(int first, int n, int W, int H, RoiState& out, FollowPath& path, std::string& err) {
     int margin = 64;
     roiMargin_->getValue(margin);
     roiMask_->getValue(out.mask);
     out.settings = roiSettings();
     out.valid = true;
     out.box = {0, 0, W, H};
+    const bool follow = roiFollow();
+    path = FollowPath();
     RoiScan scan;
     const auto t0 = std::chrono::steady_clock::now();
     for (int f = 0; f < n; ++f) {
@@ -877,20 +879,39 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return false;
       }
       const int comps = componentsOf(*img);
+      if (follow) scan.beginFrame();
       for (int row = 0; row < H; ++row)
         scan.addRow(static_cast<const float*>(img->getPixelAddress(b.x1, b.y2 - 1 - row)), comps, W, row);
     }
-    if (!scan.alphaVaries) {
+    const RoiOutcome ro = roiFromScan(scan, margin, W, H, out.box);
+    if (ro == RoiOutcome::None) {
       LOGI("process: source alpha is opaque in all %d frames: no ROI, whole frame", n);
       return true;
     }
-    if (!scan.alpha.any()) {
-      err = std::string("The source alpha is empty (nothing above ") +
-            std::to_string(kRoiThreshold).substr(0, 4) + " in any frame), so there is no ROI.";
+    if (ro == RoiOutcome::Empty) {
+      err = roiEmptyMessage();
       return false;
     }
     out.active = true;
-    out.box = expandRoi(scan.alpha, margin, W, H);
+    if (follow && followPath(scan.frames, margin, W, H, path)) {
+      out.follow = true;
+      out.box = {0, 0, path.w, path.h};
+      out.path = followHash(path);
+      int x0 = W, x1 = -1;
+      for (int f = 0; f < n; ++f)
+        if (!path.empty[size_t(f)]) x0 = std::min(x0, path.x[size_t(f)]), x1 = std::max(x1, path.x[size_t(f)]);
+      LOGI("process: ROI follow subject: crop %dx%d of %dx%d moving x %d-%d (union x %d-%d y %d-%d), margin %d, "
+           "%d of %d frames with an empty alpha (not processed, black), black out outside %d, path %d",
+           path.w, path.h, W, H, x0, x1, scan.alpha.x0, scan.alpha.x1, scan.alpha.y0, scan.alpha.y1, margin,
+           path.emptyCount(), n, int(out.mask), out.path);
+      std::string per;
+      for (int f = 0; f < n; ++f)
+        per += (f ? " " : "") + (path.empty[size_t(f)] ? std::string("-")
+                                                       : std::to_string(path.x[size_t(f)]) + "," +
+                                                             std::to_string(path.y[size_t(f)]));
+      LOGD("process: ROI follow path per frame: %s", per.c_str());
+      return true;
+    }
     LOGI("process: ROI from source alpha: bounds x %d-%d y %d-%d (union of %d frames), margin %d -> crop "
          "x %d y %d %dx%d of %dx%d, black out outside %d",
          scan.alpha.x0, scan.alpha.x1, scan.alpha.y0, scan.alpha.y1, n, margin, out.box.x,
@@ -974,7 +995,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const bool closed = gateClosed();
     for (const char* p : {kPColourMode, kPProcess, kPShowMarker, kPPurgeNode, kPPrecision, kPUnload,
                           kPHeadroom, kPSaveDefault, kPChunkSize, kPMerge,
-                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPMemory}) {
+                          kPRoiMargin, kPRoiMask, kPRoiLimit, kPRoiFollow, kPMemory, kPReverse, kPRangeIn, kPRangeOut}) {
       // Decision 82: Balanced / Low Memory fix the precision at fp8; the tiers are CUDA only.
       const bool on = !closed && !(!std::strcmp(p, kPPrecision) && offloadTier(memoryTier())) &&
                       !(!std::strcmp(p, kPMemory) && kMps);
@@ -1051,6 +1072,28 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return kFrameHolds[std::min(std::max(idx, 0), 4)];  // 0 = Auto
   }
 
+  // Decision 85: Range In / Out on the Source clip (run_plan.h resolveRange). False: the range is empty.
+  bool frameRange(FrameRange& r, std::string& err) {
+    int in = 0, out = 0;
+    rangeIn_->getValue(in);
+    rangeOut_->getValue(out);
+    const OfxRangeD cr = src_->getFrameRange();
+    return resolveRange(in, out, int(std::lround(cr.max)) - int(std::lround(cr.min)) + 1, r, err);
+  }
+
+  // Decision 84: the model sees the frames last to first.
+  bool reverse() {
+    bool v = false;
+    reverse_->getValue(v);
+    return v;
+  }
+
+  bool roiFollow() {
+    bool v = false;
+    roiFollow_->getValue(v);
+    return v;
+  }
+
   // Decision 63: the ROI box and Black Out Outside ROI change the matte, so they are part of the
   // key (two nodes on one source with different ROIs must not share mattes). Without an ROI (an
   // opaque alpha) the key is the old one, so earlier caches stay valid. Chunk Size and Merge are
@@ -1071,9 +1114,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
     // Decisions 74/75; Off = the old key. Auto: one key part per threshold version.
     const int hold = frameHold();
     if (hold != 1) sig += "|hold=" + (hold == 0 ? std::string(kAutoHoldVersion) : std::to_string(hold));
+    if (reverse()) sig += "|dir=rev";  // decision 84; Forward = the old key
     const RoiState st = roiOverride ? *roiOverride : currentRoiState();
     if (st.valid) {
-      if (st.active)
+      if (st.active && st.follow)  // decision 87: the moving crop (its path hash) and its size
+        sig += "|roi=follow" + std::to_string(st.path) + "," + std::to_string(st.box.w) + "," +
+               std::to_string(st.box.h) + ",k" + std::to_string(int(st.mask));
+      else if (st.active)
         sig += "|roi=" + std::to_string(st.box.x) + "," + std::to_string(st.box.y) + "," +
                std::to_string(st.box.w) + "," + std::to_string(st.box.h) + ",k" +
                std::to_string(int(st.mask));
@@ -1088,7 +1135,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     bool mask = false;
     roiMargin_->getValue(margin);
     roiMask_->getValue(mask);
-    return "m" + std::to_string(margin) + "k" + std::to_string(int(mask));
+    // Decision 87: Follow Subject on adds "f1"; off keeps the old settings (and so the old keys).
+    return "m" + std::to_string(margin) + "k" + std::to_string(int(mask)) + (roiFollow() ? "f1" : "");
   }
 
   // The saved ROI state, valid only while the ROI settings still match the ones it was made with.
@@ -1137,6 +1185,23 @@ class AlphaGenEffect : public OFX::ImageEffect {
     return index_.get();
   }
 
+  // Decision 86: the warning job.py recorded for the node's current run ("" = none), e.g. "Chunk 2 (frames
+  // 1037-1160) came back empty: ...". Read again on every render while the job runs, then kept.
+  std::string runWarning() {
+    std::string v;
+    roiState_->getValue(v);
+    const std::string run = parseRoiState(v).run;
+    if (run.empty()) return "";
+    if (run != warnRun_ || !warnFinal_) {
+      const std::string j = readFile(cacheRoot() + "/jobs/" + run + ".json");
+      const std::string state = jsonField(j, "state");
+      warnRun_ = run;
+      warnFinal_ = !state.empty() && state != "running";
+      warn_ = jsonField(j, "warning");
+    }
+    return warn_;
+  }
+
   std::string lastJobStatus() {
     std::string id;
     {
@@ -1169,84 +1234,23 @@ class AlphaGenEffect : public OFX::ImageEffect {
   // can log estimate vs actual (logs/vram_stats.csv).
   // GPU memory held by a live resident worker (counts as available whatever its precision).
   double residentWorkerGB(unsigned& pid) {
-    pid = 0;
-    const std::string info = readFile(workerSocket() + ".json");
-    if (info.empty() || !pidAlive(std::atoi(jsonField(info, "pid").c_str()))) return 0.0;
-    pid = unsigned(std::atoi(jsonField(info, "pid").c_str()));
-    return std::atof(jsonField(info, "vram_gb").c_str());
+    return residentWorkerGBAt(workerSocket(), pid);
   }
 
   // Host memory held by a live resident worker (82): reused or restarted, so it counts as available.
   double residentWorkerRamGB() {
-    const std::string info = readFile(workerSocket() + ".json");
-    if (info.empty() || !pidAlive(std::atoi(jsonField(info, "pid").c_str()))) return 0.0;
-    return std::atof(jsonField(info, "rss_gb").c_str());
+    return residentWorkerRamGBAt(workerSocket());
   }
 
-  // The estimated GPU need of a chunk: GPU-only (34/56; `resident` = the transformer stays between
-  // chunks) or with weight offload (82): Balanced with room for large decode tiles, Low Memory the
-  // least it runs with (ofx/MEMORY.md).
-  VramNeed vramNeed(bool fp8, MemoryTier tier, Offload offload, int w, int h, int modelFrames, bool resident) {
-    return offload != Offload::Off ? estimateVramNeedOffload(w, h, modelFrames, tier == MemoryTier::Low)
-                                   : estimateVramNeed(fp8, w, h, modelFrames, resident, kMps);
-  }
-
-  // Decision 61: Auto takes the longest chunk size whose estimated need fits the available
-  // memory, else the smallest. Without NVML it takes Full. The overlap goes with the size.
-  // With a Frame Hold (74) the model frames of a chunk are what counts. With offload (82) every
-  // chunk streams all weights on every step, so the cost is per chunk: the longest that fits is
-  // also the fastest (the same rule, on the offload estimate). Unload GPU off (`unload` false) that
-  // does not fit but would with it on: on for this run (chooseChunk, ofx/MEMORY.md "Per-run overrides").
-  ChunkChoice chooseChunkSize(int mode, bool fp8, MemoryTier tier, Offload offload, int w, int h, int frames,
-                              bool unload, double head, int hold) {
-    const VramInfo v = vramView();
-    unsigned pid = 0;
-    const double available = availableGPU(v, residentWorkerGB(pid), head);
-    double needRes[kChunkSizes], needUnl[kChunkSizes];
-    for (int s = 0; s < kChunkSizes; ++s) {
-      const int mf = heldModelFrames(std::min(heldChunkLen(s, hold), frames), hold);
-      needRes[s] = vramNeed(fp8, tier, offload, w, h, mf, true).gb;
-      needUnl[s] = vramNeed(fp8, tier, offload, w, h, mf, false).gb;
-      if (mode == 0 && v.ok)
-        LOGI("chunk size auto: %d frames/chunk needs %.1f GB (%.1f with the transformer resident; %s, offload %s), "
-             "available %.1f GB", kSizeLen[s], needUnl[s], needRes[s], kMemoryTierKeys[int(tier)], offloadArg(offload),
-             available);
-    }
-    return chooseChunk(mode, needRes, needUnl, available, v.ok, unload);
-  }
-
-  // Decision 82: host RAM for an offload mode against what is available (a resident worker's counts).
-  bool ramFits(MemoryTier t, Offload o, int clipFrames, int w, int h) {
-    const HostRam hr = ramView();
-    return !hr.ok ||
-           estimateHostRam(t, o, clipFrames, w, h, hr.totalGB).gb <= hr.availableGB + residentWorkerRamGB();
-  }
-
-  // The offload a tier runs with on this machine (Low Memory: Disk only if RAM does not fit and Disk is allowed).
-  Offload offloadFor(MemoryTier t, int clipFrames, int w, int h, bool diskOK) {
-    return offloadForTier(t, t != MemoryTier::Low || ramFits(t, Offload::Ram, clipFrames, w, h), diskOK);
-  }
-
-  // Decision 82, Memory Auto: the first of Fast, Balanced, Low Memory whose GPU estimate (at the chunk
-  // size Chunk Size would take) and host RAM need both fit. Fast is tried with Unload on before a higher
-  // tier (`unload` in/out: on for this run if Fast fits only that way). Nothing fits on the GPU: Low
-  // Memory, the least demanding, and the preflight asks (GPU or host memory). Disk is asked about too.
-  MemoryTier pickAutoTier(int chunkMode, bool fp8, int w, int h, int clipFrames, bool& unload, double head,
-                          int hold, bool diskOK) {
-    for (MemoryTier t : {MemoryTier::Fast, MemoryTier::Balanced, MemoryTier::Low}) {
-      const Offload o = offloadFor(t, clipFrames, w, h, diskOK);
-      const ChunkChoice c = chooseChunkSize(chunkMode, t == MemoryTier::Fast ? fp8 : true, t, o, w, h, clipFrames,
-                                            unload, head, hold);
-      const bool ram = o == Offload::Off || ramFits(t, o, clipFrames, w, h);
-      LOGI("memory auto: %s (offload %s) at %d frames/chunk: GPU %s%s, host RAM %s", kMemoryTierNames[int(t)],
-           offloadArg(o), kSizeLen[c.size], c.fits ? "fits" : "does not fit",
-           c.unload && !unload ? " with Unload GPU on" : "", ram ? "fits" : "does not fit");
-      if (c.fits && ram) {
-        unload = c.unload;
-        return t;
-      }
-    }
-    return MemoryTier::Low;
+  // Decisions 61/82 (run_plan.h, shared with the CLI): the live memory views this node plans with.
+  MemoryProbe memProbe() {
+    MemoryProbe p;
+    p.vram = [] { return vramView(); };
+    p.ram = [] { return ramView(); };
+    p.residentGB = [this](unsigned& pid) { return residentWorkerGB(pid); };
+    p.residentRamGB = [this] { return residentWorkerRamGB(); };
+    p.mps = kMps;
+    return p;
   }
 
   enum class Preflight { Go, Cancel, SwitchTier };
@@ -1263,6 +1267,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   // unload: the run's Unload GPU (in/out): set on for this run when GPU-only fits only that way, before any
   // question (ofx/MEMORY.md "Per-run overrides"). agreed: the user said Yes to a switch, whose question named
   // the remaining issues: no second question (one per Process, user 2026-12-05).
+  // The numbers and the logging are checkPreflight's (run_plan.h, shared with the CLI); the dialogs are here.
   Preflight preflight(int modelFrames, int w, int h, int clipFrames, MemoryTier tier, Offload offload, bool diskOK,
                       bool agreed, bool& unload, MemoryTier& switchTo, std::string& vramJson) {
     const int prec = precisionIndex();
@@ -1271,29 +1276,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
     simNeed_->getValue(simNeed);
     const bool autoNode = memoryTier() == MemoryTier::Auto;
     const double simV = simVramGB(), simR = simRamGB();
-    if (simV > 0.0 || simR > 0.0)
-      LOGI("preflight: SIMULATION ACTIVE (decision 82, diagnostic): GPU as %s GB, host RAM as %s GB",
-           simV > 0.0 ? fmtGB(simV).c_str() : "real", simR > 0.0 ? fmtGB(simR).c_str() : "real");
-    VramNeed est = vramNeed(prec == 1, tier, offload, w, h, modelFrames, !unload);
-    const VramInfo v = vramView();
-    unsigned workerPid = 0;
-    const double reusable = residentWorkerGB(workerPid);
-    const double available = availableGPU(v, reusable, head);
-    if (v.ok && simNeed <= 0.0 && !unload) {  // matte-neutral: Unload on before any offer or warning
-      const VramNeed unloaded = vramNeed(prec == 1, tier, offload, w, h, modelFrames, false);
-      if (effectiveUnload(false, est.gb <= available, unloaded.gb <= available)) {
-        LOGI("preflight: %.1f GB with the transformer resident > %.1f GB available, %.1f GB without it: Unload "
-             "GPU on for this run", est.gb, available, unloaded.gb);
-        unload = true;
-        est = unloaded;
-      }
-    }
-    const double need = simNeed > 0.0 ? simNeed : est.gb;
-    LOGI("preflight: memory %s%s, %s offload %s %dx%d largest chunk %d model frames -> model %dx%dx%d, need %.1f "
-         "GB%s; free %.1f + resident %.1f - reserve %.1f = %.1f GB available (nvml %s); disk offload %s",
-         kMemoryTierKeys[int(tier)], autoNode ? " (auto)" : "", effectivePrecision(prec).c_str(), offloadArg(offload),
-         w, h, modelFrames, est.modelW, est.modelH, est.modelFrames, need, simNeed > 0.0 ? " (simulated)" : "",
-         v.freeGB, reusable, head, available, v.ok ? "ok" : "unavailable", diskOK ? "allowed" : "off");
+    const PreflightCheck pc = checkPreflight(memProbe(), effectivePrecision(prec), prec == 1, modelFrames, w, h,
+                                             clipFrames, tier, autoNode, offload, diskOK, agreed, head, simNeed, simV,
+                                             simR, unload);
+    const double need = pc.need, available = pc.available;
 
     // The dialogs (user, 2026-12-05): say what does not fit, what is needed and what is available at most; no
     // logic, no breakdown (both stay in the log). A refusal is an error of its own and wins. Everything else that
@@ -1304,112 +1290,62 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const std::string tierName = tierLabel(tier);
     const std::string diskSlow = "about 40 minutes per chunk from a typical disk";
     const std::string startQ = "\n\nStart processing anyway?\n(Yes = start. No = cancel.)";
-
-    // Decision 82: pinned offload memory cannot be swapped, so a run whose host-RAM need is above what is
-    // free now is refused, no question (user, 2026-12-05). The Disk path is checked against its own need.
-    const HostRam hr = ramView();
-    const double ramResident = residentWorkerRamGB();
-    auto ramFor = [&](MemoryTier t, Offload o) { return estimateHostRam(t, o, clipFrames, w, h, hr.totalGB); };
-    const double ramAvailable = hr.availableGB + ramResident;
     struct Issue {
       std::string headline, text, bullet;  // alone: headline + text; with others: the bullet
     };
     std::vector<Issue> issues;
     std::string footer;  // when the host does not ask (decision 56 fallback B)
-    RamNeed ram;
-    if (offload != Offload::Off) {
-      ram = ramFor(tier, offload);
-      LOGI("preflight: host RAM need %.1f GB (pinned %.1f, worker %.1f, staging %.1f, kept for Flame %.1f); "
-           "available %.1f + resident worker %.1f = %.1f of %.1f GB (%s)",
-           ram.gb, ram.pinnedGB, ram.workerGB, ram.stagingGB, ram.reserveGB, hr.availableGB, ramResident,
-           ramAvailable, hr.totalGB, hr.ok ? "ok" : "unavailable");
-      const RamVerdict verdict = ramVerdict(ram.gb, ramAvailable, hr.totalGB, hr.ok);
-      if (verdict != RamVerdict::Fits) {
-        const bool total = verdict == RamVerdict::ShortTotal;
-        LOGW("preflight: host RAM need %.1f GB > %.1f GB %s: refused", ram.gb, total ? hr.totalGB : ramAvailable,
-             total ? "total" : "available");
-        // One hint: a node not on Auto (and not already Low Memory, which Auto would refuse too) may fit another
-        // mode; otherwise the README (or closing other applications
-        // when the computer has enough in total).
-        error("Not enough memory for " + tierName + " mode" + sim + "\n\nIt needs about " + fmtGB(ram.gb) +
-              " GB of free RAM. This computer has " + fmtGB(hr.totalGB) + " GB" +
-              (total ? "" : ", " + fmtGB(ramAvailable) + " GB of it free right now") + ".\n\n" +
-              (!autoNode && tier != MemoryTier::Low ? "Try setting Memory to Auto."
-                         : total ? "See \"Running with little memory\" in the README."
-                                 : "Close other applications and try again."));
-        // No footer: the popup says it (a footer for the same event showed as a second dialog in Flame).
-        return Preflight::Cancel;
-      }
-      if (offload == Offload::Disk) {
-        issues.push_back({"Low Memory mode will be very slow here",
-                          "There is not enough free RAM to hold the model, so it is read from disk: " + diskSlow + ".",
-                          "Very slow: the model is read from disk, " + diskSlow + "."});
-        footer = "Processing with the model read from disk: very slow.";
-      }
+    if (pc.ramVerdict != RamVerdict::Fits) {
+      const bool total = pc.ramVerdict == RamVerdict::ShortTotal;
+      // One hint: a node not on Auto (and not already Low Memory, which Auto would refuse too) may fit another
+      // mode; otherwise the README (or closing other applications
+      // when the computer has enough in total).
+      error("Not enough memory for " + tierName + " mode" + sim + "\n\nIt needs about " + fmtGB(pc.ram.gb) +
+            " GB of free RAM. This computer has " + fmtGB(pc.hr.totalGB) + " GB" +
+            (total ? "" : ", " + fmtGB(pc.ramAvailable) + " GB of it free right now") + ".\n\n" +
+            (!autoNode && tier != MemoryTier::Low ? "Try setting Memory to Auto."
+                       : total ? "See \"Running with little memory\" in the README."
+                               : "Close other applications and try again."));
+      // No footer: the popup says it (a footer for the same event showed as a second dialog in Flame).
+      return Preflight::Cancel;
+    }
+    if (pc.diskSlow) {
+      issues.push_back({"Low Memory mode will be very slow here",
+                        "There is not enough free RAM to hold the model, so it is read from disk: " + diskSlow + ".",
+                        "Very slow: the model is read from disk, " + diskSlow + "."});
+      footer = "Processing with the model read from disk: very slow.";
     }
 
-    bool warned = false;
-    if (v.ok && gpuMayNotFit(need, available)) {
+    if (pc.gpuShort) {
       // Decision 82: GPU-only does not fit but an offloading tier would: offer it, never switch silently.
-      // Balanced first (faster), then Low Memory (RAM, or Disk when RAM does not fit and Disk is allowed).
       // offload is Off here, so the offer is the only issue; its No cancels.
-      if (offload == Offload::Off && !kMps && simNeed <= 0.0 && !agreed) {
-        MemoryTier alt = MemoryTier::Fast;
-        Offload altOff = Offload::Off;
-        double altGB = 0.0;
-        for (MemoryTier t : {MemoryTier::Balanced, MemoryTier::Low}) {
-          const Offload o = offloadForTier(t, !hr.ok || ramFor(t, Offload::Ram).gb <= ramAvailable, diskOK);
-          const double gb = vramNeed(true, t, o, w, h, modelFrames, !unload).gb;
-          if (alt == MemoryTier::Fast && !gpuMayNotFit(gb, available) && (!hr.ok || ramFor(t, o).gb <= ramAvailable))
-            alt = t, altOff = o, altGB = gb;
+      if (pc.offer != MemoryTier::Fast) {
+        const MemoryTier alt = pc.offer;
+        if (prep_) prep_->set(0.5, "Memory warning: answer the question in Flame", true);
+        const std::string altName = tierLabel(alt);
+        std::string msg = "This clip may not fit in " + tierName + " mode" + sim + "\n\nIt needs about " +
+                          fmtGB(need) + " GB; " + fmtGB(available) + " GB are free. " + altName +
+                          " needs less and is a bit slower.";
+        if (pc.offerOffload == Offload::Disk) msg += " " + altName + " reads the model from disk: " + diskSlow + ".";
+        // Offloading runs fp8 and Precision is in the cache key, so Yes sets the node's Precision: say so
+        // when it changes (PR #4 review).
+        msg += "\n\nSwitch to " + altName + " and process?\n(Yes = switch" +
+               (prec == 0 ? std::string(", set Precision to fp8 on this node") : std::string()) +
+               " and process. No = cancel.)";
+        const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
+        LOGI("preflight: memory tier offered, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
+        if (reply == OFX::Message::eMessageReplyYes) {
+          switchTo = alt;
+          return Preflight::SwitchTier;
         }
-        LOGI("preflight: GPU-only needs %.1f > %.1f GB -> offer %s (offload %s, %.1f GB GPU, %.1f GB RAM)", need,
-             available, kMemoryTierKeys[int(alt)], offloadArg(altOff), altGB, ramFor(alt, altOff).gb);
-        if (alt != MemoryTier::Fast) {
-          if (prep_) prep_->set(0.5, "Memory warning: answer the question in Flame", true);
-          const std::string altName = tierLabel(alt);
-          std::string msg = "This clip may not fit in " + tierName + " mode" + sim + "\n\nIt needs about " +
-                            fmtGB(need) + " GB; " + fmtGB(available) + " GB are free. " + altName +
-                            " needs less and is a bit slower.";
-          if (altOff == Offload::Disk) msg += " " + altName + " reads the model from disk: " + diskSlow + ".";
-          // Offloading runs fp8 and Precision is in the cache key, so Yes sets the node's Precision: say so
-          // when it changes (PR #4 review).
-          msg += "\n\nSwitch to " + altName + " and process?\n(Yes = switch" +
-                 (prec == 0 ? std::string(", set Precision to fp8 on this node") : std::string()) +
-                 " and process. No = cancel.)";
-          const OFX::Message::MessageReplyEnum reply = sendMessage(OFX::Message::eMessageQuestion, "", msg);
-          LOGI("preflight: memory tier offered, reply %d (0 OK, 1 Yes, 2 No, 3 Failed)", int(reply));
-          if (reply == OFX::Message::eMessageReplyYes) {
-            switchTo = alt;
-            return Preflight::SwitchTier;
-          }
-          if (reply == OFX::Message::eMessageReplyNo) return Preflight::Cancel;
-        }
+        if (reply == OFX::Message::eMessageReplyNo) return Preflight::Cancel;
       }
-      // Who holds the rest: Flame (this process), our resident worker, everyone else (log only).
-      double flame = 0.0, others = 0.0;
-      std::string list;
-      int listed = 0;
-      for (const auto& p : queryGpuProcesses()) {
-        const double gb = std::max(0.0, p.usedGB);
-        if (p.pid == unsigned(getpid())) {
-          flame += gb;
-        } else if (p.pid != workerPid) {
-          others += gb;
-          if (gb >= 0.1 && listed < 4) {
-            list += std::string(listed++ ? ", " : "") + p.name + " " + fmtGB(gb);
-          }
-        }
-      }
-      LOGW("preflight: GPU %.1f GB total, %.1f free; Flame holds %.1f GB, LTX worker %.1f GB, other apps %.1f GB (%s)",
-           v.totalGB, v.freeGB, flame, reusable, others, list.c_str());
       issues.push_back({"This clip may not fit in GPU memory",
                         "It needs about " + fmtGB(need) + " GB; at most " + fmtGB(available) + " GB are free.",
                         "May not fit in GPU memory: needs about " + fmtGB(need) + " GB, at most " + fmtGB(available) +
                             " GB free."});
       footer = "Processing although the clip may not fit in GPU memory (need ~" + fmtGB(need) + " GB, available " +
                fmtGB(available) + " GB).";
-      warned = true;
     }
     if (!issues.empty()) {
       std::string lines;
@@ -1428,17 +1364,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         if (reply != OFX::Message::eMessageReplyYes) setPersistentMessage(OFX::Message::eMessageWarning, "", footer);
       }
     }
-    char buf[768];
-    std::snprintf(buf, sizeof buf,
-                  "{\"estimate_gb\":%.2f,\"free_gb\":%.2f,\"total_gb\":%.2f,\"resident_gb\":%.2f,"
-                  "\"reserve_gb\":%.2f,\"model_w\":%d,\"model_h\":%d,\"model_frames\":%d,\"nvml\":%s,"
-                  "\"warned\":%s,\"memory\":\"%s\",\"offload\":\"%s\",\"ram_need_gb\":%.2f,\"ram_available_gb\":%.2f,"
-                  "\"sim_vram_gb\":%.2f,\"sim_ram_gb\":%.2f,",
-                  need, v.freeGB, v.totalGB, reusable, head, est.modelW, est.modelH, est.modelFrames,
-                  v.ok ? "true" : "false", warned ? "true" : "false", kMemoryTierKeys[int(tier)], offloadArg(offload),
-                  ram.gb, ramAvailable,
-                  simV, simR);
-    vramJson = std::string(buf) + "\"gpu\":" + jsonStr(v.name) + ",\"driver\":" + jsonStr(v.driver) + "}";
+    vramJson = preflightJson(pc, tier, offload, pc.gpuShort, simV, simR);
     return Preflight::Go;
   }
 
@@ -1472,8 +1398,21 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return error("No models found in the Model Folder: " + modelDir);
     }
     const OfxRangeD r = src_->getFrameRange();
-    const int first = int(std::lround(r.min));
-    const int n = int(std::lround(r.max)) - first + 1;
+    const int clipFirst = int(std::lround(r.min));
+    const int clipN = int(std::lround(r.max)) - clipFirst + 1;
+    // Decision 85: only the frames of Range In / Out are read, scanned, staged and processed.
+    FrameRange range;
+    std::string rangeErr;
+    if (!frameRange(range, rangeErr)) return error(rangeErr);
+    const int first = clipFirst + range.first;
+    const int n = range.n;
+    // "frames 37-160" in the Status and ROI fields when a range is set (numbers as Range In / Out count).
+    const std::string rangeText = range.set ? "frames " + std::to_string(range.first + 1) + "-" +
+                                                  std::to_string(range.first + range.n)
+                                            : std::string();
+    if (range.set)
+      LOGI("process: Range In/Out: %s of the clip's %d (OFX times %d-%d)", rangeText.c_str(), clipN, first,
+           first + n - 1);
     const OfxRectD rod = src_->getRegionOfDefinition(time);
     const int fullW = int(std::lround(rod.x2 - rod.x1)), fullH = int(std::lround(rod.y2 - rod.y1));
     // job.py needs numpy: the system python3 has it on Rocky 9 but not on macOS, where the job
@@ -1506,8 +1445,15 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
     // Decision 63: the crop. Without an alpha matte the box is the whole frame.
     RoiState roi;
-    if (!computeRoi(first, n, fullW, fullH, roi, err)) return err.empty() ? prepCancelled() : error(err);
+    FollowPath path;
+    if (!computeRoi(first, n, fullW, fullH, roi, path, err)) return err.empty() ? prepCancelled() : error(err);
     const bool useRoi = roi.active;
+    // Decisions 84/87: the frames the model sees, in its order; Follow Subject skips the empty-alpha frames
+    // (black at render) and plans each run of frames between them on its own.
+    const bool rev = reverse();
+    const bool follow = roi.follow;
+    const std::vector<int> staged = stagedFrames(n, rev, follow ? &path.empty : nullptr);
+    const int ns = int(staged.size());
     // Decision 72: no 6K. Checked on what the model sees (the crop), before anything is staged.
     if (std::max(roi.box.w, roi.box.h) >= kMaxLongSide)
       return error(std::string(useRoi ? "The region of interest" : "The frame") + " is " +
@@ -1529,6 +1475,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
     headroom_->getValue(head);
     chunkSize_->getValue(chunkMode);
     merge_->getValue(mergeMode);
+    if (follow && followChunkMode(chunkMode) != chunkMode) {
+      LOGI("process: follow subject: Chunk Size Auto takes Quarter (33 frames)");
+      chunkMode = followChunkMode(chunkMode);
+    }
     // Frame Hold (74/75). Auto plans its chunks after staging, from the motion measured while
     // staging; memory is checked before that against the worst case (4x), which bounds any plan.
     const int hold = frameHold();
@@ -1540,7 +1490,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
     bool runUnload = unload;
     // Decision 82: Memory Auto picks the tier now, from the free GPU memory, the host RAM and the crop.
     if (nodeTier == MemoryTier::Auto) {
-      tier = pickAutoTier(chunkMode, prec == 1, roi.box.w, roi.box.h, n, runUnload, head, planHold, diskOK);
+      tier = pickAutoTier(memProbe(), chunkMode, prec == 1, roi.box.w, roi.box.h, ns, runUnload, head, planHold,
+                          diskOK);
       if (offloadTier(tier) && prec == 0) {
         // Offloading runs fp8: a bf16 node is not switched silently (34); the preflight offers it.
         LOGI("memory auto: %s fits but needs fp8 (Precision is bf16): GPU-only, the preflight asks",
@@ -1549,19 +1500,14 @@ class AlphaGenEffect : public OFX::ImageEffect {
       }
       LOGI("memory auto -> %s", kMemoryTierNames[int(tier)]);
     }
-    offload = offloadFor(tier, n, roi.box.w, roi.box.h, diskOK);
+    offload = offloadFor(memProbe(), tier, ns, roi.box.w, roi.box.h, diskOK);
     auto plan = [&] {
-      const ChunkChoice cc =
-          chooseChunkSize(chunkMode, prec == 1, tier, offload, roi.box.w, roi.box.h, n, runUnload, head, planHold);
-      sizeIdx = cc.size, runUnload = cc.unload;
-      overlap = hold == 0 ? kSizeOverlap[sizeIdx] : heldOverlap(sizeIdx, hold);
-      chunks.clear();
-      modelFrames = std::min(kSizeLen[sizeIdx], heldModelFrames(n, planHold));
-      if (hold != 0) {
-        chunks = planChunks(n, heldChunkLen(sizeIdx, hold), overlap);
-        modelFrames = 0;
-        for (auto& c : chunks) c.hold = hold, modelFrames = std::max(modelFrames, heldModelFrames(c.len, hold));
-      }
+      const RunPlan rp = planRun(memProbe(), chunkMode, prec == 1, tier, offload, roi.box.w, roi.box.h, ns, runUnload,
+                                 head, hold);
+      sizeIdx = rp.sizeIdx, runUnload = rp.unload, overlap = rp.overlap, modelFrames = rp.modelFrames;
+      chunks = rp.chunks;
+      // Decision 87: per segment (no chunk spans a skipped frame); segments are shorter, so the memory holds.
+      if (follow && hold != 0) chunks = planSegments(segmentLengths(staged), sizeIdx, hold, overlap, {});
       LOGI("process: chunk size %s -> %d model frames, overlap %d; frame hold %s; merge %s; memory %s, offload %s, "
            "unload %s", kChunkSizeNames[chunkMode], kSizeLen[sizeIdx], overlap,
            kFrameHoldNames[std::min(4, std::max(0, frameHoldIndex()))], kMergeNames[mergeMode],
@@ -1571,7 +1517,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     std::string vramJson;
     MemoryTier switchTo = MemoryTier::Fast;
     Preflight pf =
-        preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, false, runUnload, switchTo, vramJson);
+        preflight(modelFrames, roi.box.w, roi.box.h, ns, tier, offload, diskOK, false, runUnload, switchTo, vramJson);
     if (pf == Preflight::SwitchTier) {
       // Decision 82: the user said Yes to an offloading tier. The node shows it (an explicit tier on the
       // node, Auto stays Auto; Precision fp8), so render's cache key and later runs match this one.
@@ -1582,11 +1528,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
       setPrecisionIfChanged(1);
       refreshSetupUi();
       tier = switchTo;
-      offload = offloadFor(tier, n, roi.box.w, roi.box.h, diskOK);
+      offload = offloadFor(memProbe(), tier, ns, roi.box.w, roi.box.h, diskOK);
       prec = 1;
       runUnload = unload;
       plan();
-      pf = preflight(modelFrames, roi.box.w, roi.box.h, n, tier, offload, diskOK, true, runUnload, switchTo, vramJson);
+      pf = preflight(modelFrames, roi.box.w, roi.box.h, ns, tier, offload, diskOK, true, runUnload, switchTo, vramJson);
     }
     if (pf != Preflight::Go) return;
     if (runUnload && !unload) {
@@ -1607,26 +1553,32 @@ class AlphaGenEffect : public OFX::ImageEffect {
                               std::to_string(std::time(nullptr));
     LogScope scope(nodeId_, jobId);
     const std::string input = stagingDir() + "/ltxag_job_" + jobId + "_in.bin";
-    LOGI("process: t=%g clip [%d,%d] %d frames, %s chunk(s), params %s", time, first, first + n - 1, n,
-         hold == 0 ? "auto" : std::to_string(chunks.size()).c_str(), sig.c_str());
+    LOGI("process: t=%g clip [%d,%d] %d frames, %s chunk(s), %s, params %s", time, first, first + n - 1, n,
+         hold == 0 ? "auto" : std::to_string(chunks.size()).c_str(), reverse() ? "reverse (last frame first)" : "forward",
+         sig.c_str());
 
-    std::vector<std::string> keys(n);
+    // Decision 84: staged position s holds frame stagedOffset(s); keys and thumbs stay in frame order (the
+    // matte index), the manifest gets the keys in staged order (each matte lands under its own frame's key).
+    std::vector<std::string> keys(n, emptyAlphaKey());  // decision 87: skipped frames keep the empty-alpha key
     int w = 0, h = 0;
     const int cw = roi.box.w, ch = roi.box.h;  // what the model sees
     FrameWriter writer;
-    std::vector<float> rgb, maskRow;
     std::vector<uint16_t> frame;
-    std::unique_ptr<MotionAnalyzer> analyzer;  // Auto Frame Hold (75)
+    std::unique_ptr<MotionAnalyzer> analyzer;  // Auto Frame Hold (75), on the crop as the model sees it (87 too)
     if (hold == 0) analyzer.reset(new MotionAnalyzer(cw, ch));
-    std::vector<double> motion(n, 0.0);
-    std::vector<float> thumbs;  // the run's matte index (80)
+    // Black Out Outside ROI: the source times its own alpha matte, in the source's colour space
+    // (black stays near black after the colour conversion). run_plan.h, shared with the CLI.
+    CropStager stager(roi.box, fullW, useRoi, roi.mask, analyzer.get());
+    std::vector<double> motion(size_t(ns), 0.0);
+    std::vector<float> thumbs(size_t(n) * kThumbSize);  // the run's matte index (80), in frame order
     const auto t0 = std::chrono::steady_clock::now();
-    for (int f = 0; f < n; ++f) {
-      if (!prepFrame(1, f, n, t0)) {
+    for (int s = 0; s < ns; ++s) {
+      if (!prepFrame(1, s, ns, t0)) {
         writer.close();
         unlink(input.c_str());
         return prepCancelled();
       }
+      const int f = staged[size_t(s)];
       std::unique_ptr<OFX::Image> img;
       try {
         img.reset(src_->fetchImage(double(first + f)));
@@ -1639,7 +1591,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return error("Flame did not provide source frame " + std::to_string(first + f) + ".");
       }
       const OfxRectI b = img->getBounds();
-      if (f == 0) {
+      if (s == 0) {
         w = b.x2 - b.x1, h = b.y2 - b.y1;
         LOGI("process: source %dx%d %s depth %d", w, h, img->getPixelComponentsProperty().c_str(),
              int(img->getPixelDepth()));
@@ -1647,12 +1599,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
           return error("Only 32-bit float images are supported.");
         if (w != fullW || h != fullH)
           return error("Source frame size differs from the clip's region of definition.");
-        if (!writer.open(input, cw, ch, n, err)) {
+        if (!writer.open(input, cw, ch, ns, err)) {
           unlink(input.c_str());
           return error(err);
         }
-        rgb.resize(size_t(cw) * 3);
-        maskRow.resize(size_t(w));
         frame.resize(size_t(cw) * ch * 3);
       } else if (b.x2 - b.x1 != w || b.y2 - b.y1 != h) {
         writer.close();
@@ -1660,29 +1610,17 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return error("Source frames differ in size within the clip.");
       }
       const int sc = img->getPixelComponents() == OFX::ePixelComponentRGBA ? 4 : 3;
-      // Black Out Outside ROI: the source times its own alpha matte, in the source's colour space
-      // (black stays near black after the colour conversion).
-      const bool blackOut = useRoi && roi.mask;
+      if (follow) stager.setOrigin(path.x[size_t(f)], path.y[size_t(f)]);  // decision 87: this frame's crop
+      const int y0 = follow ? path.y[size_t(f)] : roi.box.y;
       for (int row = 0; row < ch; ++row) {
-        const int srcRow = roi.box.y + row;
-        const auto* p = static_cast<const float*>(img->getPixelAddress(b.x1 + roi.box.x, b.y2 - 1 - srcRow));
-        for (int x = 0; x < cw; ++x)
-          for (int k = 0; k < 3; ++k) rgb[size_t(x) * 3 + k] = p[size_t(x) * sc + k];
-        if (useRoi && (blackOut || analyzer))
-          roiRowAlpha(static_cast<const float*>(img->getPixelAddress(b.x1, b.y2 - 1 - srcRow)), sc, w,
-                      maskRow.data());
-        // Motion on the picture before Black Out, inside the ROI matte (75).
-        if (analyzer) analyzer->addRow(row, rgb.data(), useRoi ? maskRow.data() + roi.box.x : nullptr);
-        if (blackOut) {
-          for (int x = 0; x < cw; ++x)
-            for (int k = 0; k < 3; ++k) rgb[size_t(x) * 3 + k] *= maskRow[size_t(roi.box.x + x)];
-        }
-        floatToHalf(rgb.data(), frame.data() + size_t(row) * cw * 3, rgb.size());
+        const int srcRow = y0 + row;
+        stager.row(row, static_cast<const float*>(img->getPixelAddress(b.x1, b.y2 - 1 - srcRow)), sc,
+                   frame.data() + size_t(row) * cw * 3);
       }
-      if (analyzer) motion[f] = analyzer->endFrame();
+      if (analyzer) motion[s] = analyzer->endFrame();  // in the order the model sees (75)
       keys[f] = matteKey(hashImage(*img), sig);
       const std::vector<float> thumb = imageThumb(*img);
-      thumbs.insert(thumbs.end(), thumb.begin(), thumb.end());
+      std::copy(thumb.begin(), thumb.end(), thumbs.begin() + ptrdiff_t(f) * kThumbSize);
       if (!writer.writeFrame(frame.data(), err)) {
         writer.close();
         unlink(input.c_str());
@@ -1693,10 +1631,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
     if (prep_) prep_->set(1.0, "Starting the job", true);
     const double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    LOGI("process: staged %d frames in %.2f s (%.1f ms/frame), %.1f MB in %s", n, sec,
-         1000.0 * sec / n, double(n) * cw * ch * 6 / 1048576.0, input.c_str());
+    LOGI("process: staged %d frames in %.2f s (%.1f ms/frame), %.1f MB in %s", ns, sec,
+         1000.0 * sec / ns, double(ns) * cw * ch * 6 / 1048576.0, input.c_str());
     if (hold == 0) {
-      chunks = planAutoChunks(autoHolds(motion), sizeIdx);
+      chunks = follow ? planSegments(segmentLengths(staged), sizeIdx, 0, 0, motion)
+                      : planAutoChunks(autoHolds(motion), sizeIdx);
       std::vector<double> sorted(motion.begin() + 1, motion.end());
       std::sort(sorted.begin(), sorted.end());
       std::string plan;
@@ -1707,9 +1646,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
       LOGI("process: auto hold: motion px/frame median %.1f, max %.1f; %d chunk(s) %s; %d model frames "
            "for %d frames",
            sorted.empty() ? 0.0 : sorted[sorted.size() / 2], sorted.empty() ? 0.0 : sorted.back(),
-           int(chunks.size()), plan.c_str(), total, n);
+           int(chunks.size()), plan.c_str(), total, ns);
       std::string per;
-      for (int f = 1; f < n; ++f) per += (f > 1 ? " " : "") + std::to_string(int(std::lround(motion[f])));
+      for (int f = 1; f < ns; ++f) per += (f > 1 ? " " : "") + std::to_string(int(std::lround(motion[f])));
       LOGD("process: auto hold: motion per frame %s", per.c_str());
     }
 
@@ -1717,31 +1656,27 @@ class AlphaGenEffect : public OFX::ImageEffect {
     int sim = 0;
     simSeconds_->getValue(seconds);
     simulate_->getValue(sim);
-    std::ostringstream js;
-    js << "{\"job_id\":" << jsonStr(jobId) << ",\"node_id\":" << jsonStr(nodeId_)
-       << ",\"input\":" << jsonStr(input) << ",\"width\":" << cw << ",\"height\":" << ch
-       << ",\"full_width\":" << w << ",\"full_height\":" << h;
-    if (useRoi)
-      js << ",\"roi\":[" << roi.box.x << "," << roi.box.y << "," << roi.box.w << "," << roi.box.h << "]";
-    js << ",\"merge\":" << (mergeMode == 1 ? "\"flow\"" : "\"smooth\"")
-       << ",\"frames\":" << n << ",\"chunks\":[";
-    for (size_t c = 0; c < chunks.size(); ++c)
-      js << (c ? "," : "") << "[" << chunks[c].start << "," << chunks[c].len << "]";
-    js << "],\"holds\":[";
-    for (size_t c = 0; c < chunks.size(); ++c) js << (c ? "," : "") << chunks[c].hold;
-    js << "],\"frame_keys\":[";
-    for (int f = 0; f < n; ++f) js << (f ? "," : "") << jsonStr(keys[f]);
-    js << "],\"contrib\":[";
-    for (int f = 0; f < n; ++f) {
-      js << (f ? "," : "") << "[";
-      const auto contrib = frameContributions(chunks, f, overlap, mergeMode == 0);
-      for (size_t c = 0; c < contrib.size(); ++c)
-        js << (c ? "," : "") << "[" << contrib[c].chunk << "," << contrib[c].weight << "]";
-      js << "]";
+    ManifestSpec ms;
+    ms.jobId = jobId, ms.nodeId = nodeId_, ms.input = input;
+    ms.width = cw, ms.height = ch, ms.fullWidth = w, ms.fullHeight = h, ms.frames = ns;
+    ms.useRoi = useRoi, ms.roi = roi.box;
+    ms.flowMerge = mergeMode == 1;
+    ms.chunks = chunks, ms.overlap = overlap;
+    for (int s = 0; s < ns; ++s) ms.keys.push_back(keys[size_t(staged[size_t(s)])]);
+    ms.reverse = rev, ms.firstFrame = range.first + 1;
+    if (follow) {  // decision 87: each matte goes back at its own crop; numbers skip the empty frames
+      for (int f : staged) {
+        ms.roiPath.emplace_back(path.x[size_t(f)], path.y[size_t(f)]);
+        ms.frameNumbers.push_back(range.first + 1 + f);
+      }
+      ms.roi = {ms.roiPath[0].first, ms.roiPath[0].second, cw, ch};
+      const bool retry = !cfg.count("follow_retry") || cfg.at("follow_retry") != "0";
+      if (retry) ms.emptyRetryOverlap = kSizeOverlap[sizeIdx];
+      LOGI("process: follow subject: %d of %d frames staged in %zu segment(s); empty-chunk retry %s", ns, n,
+           segmentLengths(staged).size(), retry ? "on" : "off (follow_retry=0)");
     }
-    js << "],\"cache_root\":" << jsonStr(root)
-       << ",\"worker\":"
-       << jsonStr(resourcesDir() + (useDummy() ? "/worker/dummy_worker.py" : "/worker/ltx_worker.py"));
+    ms.cacheRoot = root;
+    ms.worker = resourcesDir() + (useDummy() ? "/worker/dummy_worker.py" : "/worker/ltx_worker.py");
     // Input Colour: the mode and the colourspace the host delivered the frames in (worker:
     // colour.Converter). ocio_config stays "": the worker uses Flame's ACES 2.0 config, which has
     // the fixed view; the host's config is only logged.
@@ -1749,25 +1684,22 @@ class AlphaGenEffect : public OFX::ImageEffect {
     LOGI("process: Input Colour %s, Source delivered in '%s' (host OCIO config '%s')",
          kColourModeNames[colourMode()], deliveredCs.c_str(),
          getPropertySet().propGetString(kOfxImageEffectPropOCIOConfig, false).c_str());
-    js << ",\"colour\":" << jsonStr(kColourModeNames[colourMode()]) << ",\"colour_tag\":" << jsonStr(deliveredCs);
+    ms.colour = kColourModeNames[colourMode()], ms.colourTag = deliveredCs;
     if (!useDummy()) {
-      js << ",\"worker_python\":" << jsonStr(ltxPython) << ",\"worker_args\":[\"--model-dir\","
-         << jsonStr(modelDir) << ",\"--embeddings\"," << jsonStr(root + "/prompt-empty.safetensors")
-         << "],\"worker_socket\":" << jsonStr(workerSocket()) << ",\"model_dir\":" << jsonStr(modelDir)
-         << ",\"ocio_config\":\"\",\"seed\":1234";
+      ms.real = true;
+      ms.workerPython = ltxPython, ms.modelDir = modelDir, ms.embeddings = root + "/prompt-empty.safetensors";
+      ms.workerSocket = workerSocket(), ms.seed = 1234;
     }
-    js << ",\"unload\":" << (runUnload ? "true" : "false");  // the run's, so the worker unloads after it
-    js
-       << ",\"seconds\":" << seconds << ",\"simulate\":" << jsonStr(kSimulations[sim])
-       << ",\"precision\":" << jsonStr(effectivePrecision(prec)) << ",\"memory\":" << jsonStr(kMemoryTierKeys[int(tier)])
-       << ",\"offload\":" << jsonStr(offloadArg(offload))
-       << ",\"sim_vram_gb\":" << simVramGB() << ",\"sim_ram_gb\":" << simRamGB() << ",\"vram\":" << vramJson
-       << ",\"flame_pid\":" << getpid()
-       << ",\"title\":" << jsonStr("LTX Alpha Gen - " + std::to_string(n) + " frames") << "}";
+    ms.unload = runUnload;  // the run's, so the worker unloads after it
+    ms.seconds = seconds, ms.simulate = kSimulations[sim];
+    ms.precision = effectivePrecision(prec), ms.memory = kMemoryTierKeys[int(tier)], ms.offload = offloadArg(offload);
+    ms.simVramGB = simVramGB(), ms.simRamGB = simRamGB(), ms.vramJson = vramJson;
+    ms.flamePid = getpid();
+    ms.title = "LTX Alpha Gen - " + std::to_string(ns) + " frames";
     const std::string manifest = stagingDir() + "/ltxag_job_" + jobId + ".json";
     {
       std::ofstream mf(manifest);
-      mf << js.str();
+      mf << manifestJson(ms);
     }
     const std::string level = logLevel() == LogLevel::Debug ? "debug" : "info";
     // Before the launch: the render Flame triggers right after this button press must already
@@ -1783,14 +1715,21 @@ class AlphaGenEffect : public OFX::ImageEffect {
     else
       LOGW("process: matte index not written (%s): render will need the exact source", indexErr.c_str());
     setIfChanged(roiState_, formatRoiState(roi));  // render keys on it from now on
-    setIfChanged(roiInfo_, useRoi ? "Crop " + std::to_string(roi.box.w) + "x" + std::to_string(roi.box.h)
-                                  : std::string("None (alpha opaque)"));
-    markPending(root, keys, getpid());
+    // "Crop 1536x896" / "Follow 768x512" (87); Flame cuts at ~30 characters (four-digit numbers may be cut)
+    const std::string cropText = std::string(follow ? "Follow " : "Crop ") + std::to_string(roi.box.w) + "x" +
+                                 std::to_string(roi.box.h);
+    if (range.set)  // "Crop 1536x896, frames 37-160"
+      setIfChanged(roiInfo_, (useRoi ? cropText : std::string("No crop")) + ", " + rangeText);
+    else if (follow && path.emptyCount())  // "Follow 768x512, 31 empty"
+      setIfChanged(roiInfo_, cropText + ", " + std::to_string(path.emptyCount()) + " empty");
+    else
+      setIfChanged(roiInfo_, useRoi ? cropText : std::string("None (alpha opaque)"));
+    markPending(root, ms.keys, getpid());  // the staged frames (87: not the skipped ones)
     const bool ok = launchDetached(
         {jobPython, "-I", "-B", resourcesDir() + "/worker/job.py", manifest},
         cleanEnvironment({"LTXAG_LOG_LEVEL=" + level}), err);
     if (!ok) {
-      clearPending(root, keys);
+      clearPending(root, ms.keys);
       unlink(input.c_str());
       unlink(manifest.c_str());
       unlink(indexPath(root, jobId).c_str());
@@ -1801,10 +1740,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
       std::lock_guard<std::mutex> lock(jobMutex_);
       lastJobId_ = jobId;
     }
-    setIfChanged(status_, "Processing " + std::to_string(n) + " frames");
+    setIfChanged(status_, range.set ? "Processing " + rangeText : "Processing " + std::to_string(ns) + " frames");
     LOGI("process: job launched (job python %s, worker %s)", jobPython.c_str(),
          useDummy() ? "dummy" : ltxPython.c_str());
-    startWatcher(jobId, root, keys);
+    startWatcher(jobId, root, ms.keys);  // the staged frames' keys (87: not the skipped ones)
   }
 
   // --- Decision 42 (a): follow the job and nudge Flame to re-render. EXPERIMENT. ---
@@ -1886,8 +1825,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
       if (state == "running")
         text = "Processing: " + jsonField(j, "chunks_done") + "/" + jsonField(j, "chunks") +
                " chunks done";
-      else if (state == "done")
-        text = "Done: " + jsonField(j, "frames_done") + " frames";
+      else if (state == "done") {
+        const int empty = emptyChunkCount(j);  // decision 86: the footer has the details
+        text = "Done: " + jsonField(j, "frames_done") + " frames" +
+               (empty ? ", " + std::to_string(empty) + (empty == 1 ? " empty chunk" : " empty chunks") : "");
+      }
       else if (state == "cancelled")
         text = "Cancelled";
       else
@@ -2041,6 +1983,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::Clip* dst_;
   OFX::ChoiceParam* chunkSize_;
   OFX::ChoiceParam* frameHold_;
+  OFX::BooleanParam* reverse_;
+  OFX::IntParam* rangeIn_;
+  OFX::IntParam* rangeOut_;
   OFX::ChoiceParam* memory_;
   OFX::ChoiceParam* legacyOffload_;
   OFX::ChoiceParam* merge_;
@@ -2049,6 +1994,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::BooleanParam* roiLimit_;
   OFX::StringParam* roiState_;
   OFX::StringParam* roiInfo_;
+  OFX::BooleanParam* roiFollow_;
   OFX::ChoiceParam* colourMode_;
   OFX::ChoiceParam* legacyColour_;
   OFX::StringParam* status_;
@@ -2091,6 +2037,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
   std::unique_ptr<MatteIndex> index_;  // runIndex(): the loaded index of indexPath_ (80)
   std::string indexPath_;
   std::string changedLoggedRun_;  // the index whose changed source was logged at WARN
+  std::string warnRun_, warn_;     // runWarning(): the run read last and its warning (86)
+  bool warnFinal_ = false;
   std::atomic<bool> stopFlag_{false};
 };
 
@@ -2247,10 +2195,10 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
           gMain);
     place(*label(kPStatus, "Status", "Not processed"), gMain);
     auto* marker = labelled(desc.defineBooleanParam(kPShowMarker), "Show Marker",
-                            "Draw a faint marker (PROCESSING, NOT CONNECTED) on frames without a "
-                            "matte. Off: such frames are plain black. A missing matte on a "
-                            "processed node always shows MATTE MISSING.");
-    marker->setDefault(true);
+                            "Draw a marker (PROCESSING, MATTE MISSING, NOT PROCESSED, ...) on frames "
+                            "without a matte. Off: such frames are plain black; the footer still says "
+                            "why, and a missing matte still fails the render. SETUP REQUIRED is always shown.");
+    marker->setDefault(false);
     place(*marker, gMain);
 
     // --- GPU Memory (5 rows: 2 + 2 + 1; decision 82) ---
@@ -2305,7 +2253,8 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     // --- Motion (2 rows; decisions 52, 74): the 6th column of tab 1 (Alpha Gen, GPU Memory,
     // Chunking, Motion, ROI, Cache), so the Setup page's groups overflow to tab 2, which Flame
     // names after the next page ("Setup").
-    auto* gMotion = group("grpMotion", "Motion", main);
+    // Decision 85: labelled "Frames" since Range In / Out joined it (the group id is unchanged).
+    auto* gMotion = group("grpMotion", "Frames", main);
     auto* hold = labelled(desc.defineChoiceParam(kPFrameHold), "Frame Hold",
                           "For fast motion. The model packs 8 frames into one step, so motion "
                           "within 8 frames can blur the matte. 2x/4x/8x repeat each frame so a "
@@ -2315,8 +2264,27 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     for (const char* c : kFrameHoldNames) hold->appendOption(c);
     hold->setDefault(0);
     place(*hold, gMotion);
+    // Decision 84: a boolean (1 row): a choice takes 2, and the column also holds Range In / Out (85).
+    auto* rev = labelled(desc.defineBooleanParam(kPReverse), "Reverse",
+                         "Runs the clip backwards: use it when the subject is clearest at the end.");
+    rev->setDefault(false);
+    place(*rev, gMotion);
+    // Decision 85: two int fields (1 row each), 0 = the clip's first / last frame, so no on/off switch
+    // (the column has no row left for one) and a new node processes the whole clip as before.
+    auto* rin = labelled(desc.defineIntParam(kPRangeIn), "Range In",
+                         "First frame to process, counted from 1 at the clip's first frame. 0: from the "
+                         "start. Frames outside the range get a black matte.");
+    auto* rout = labelled(desc.defineIntParam(kPRangeOut), "Range Out",
+                          "Last frame to process, counted from 1 at the clip's first frame. 0: to the end.");
+    for (auto* p : {rin, rout}) {
+      p->setRange(0, 1000000);
+      p->setDisplayRange(0, 1000);
+      p->setDefault(0);
+      p->setAnimates(false);
+      place(*p, gMotion);
+    }
 
-    // --- ROI (4 rows; decision 63): the matte is the picture's own alpha ---
+    // --- ROI (5 rows; decisions 63, 87): the matte is the picture's own alpha ---
     auto* gRoi = group("grpRoi", "ROI (Alpha)", main);
     place(*label(kPRoiInfo, "ROI", "Alpha = ROI"), gRoi);
     auto* rmargin = labelled(desc.defineIntParam(kPRoiMargin), "ROI Margin (px)",
@@ -2337,6 +2305,13 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
                             "reprocessing needed).");
     rlimit->setDefault(false);
     place(*rlimit, gRoi);
+    // Decision 87: a boolean, not a Fixed / Follow dropdown: a choice takes 2 rows and the column has 1 left.
+    auto* rfollow = labelled(desc.defineBooleanParam(kPRoiFollow), "Follow Subject",
+                             "Off: one crop around the alpha of all frames. On: a crop that moves with the "
+                             "alpha, sized for the largest frame; frames with an empty alpha get a black matte. "
+                             "For subjects that move across the frame.");
+    rfollow->setDefault(false);
+    place(*rfollow, gRoi);
 
     // --- Cache (5 rows) ---
     auto* gCache = group("grpCache", "Cache", main);

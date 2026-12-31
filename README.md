@@ -6,14 +6,20 @@ Generate an alpha matte from an RGB clip, directly in Flame, using Lightricks'
 **LTX-2.5 Alpha Gen** IC-LoRA. It runs locally on your own GPU: NVIDIA on Linux, or Apple
 Silicon on macOS. There is no cloud service and no ComfyUI.
 
-> **Status: v1.1.** The plugin works in Flame and has produced good mattes on real footage.
+> **Status: v1.2.** The plugin works in Flame and has produced good mattes on real footage.
 > Setup is guided, and the viewer refreshes by itself when a job finishes. It runs on Linux with
 > NVIDIA GPUs and on macOS with Apple Silicon (much slower; see [macOS](#macos-apple-silicon)).
-> New in 1.1: the **Memory** setting, so NVIDIA cards with 8 to 32 GB can run it too, given
-> plenty of system RAM (see [Memory](#memory)). Earlier: **Input Colour Auto** (1.0), **Frame
-> Hold** for fast motion (0.2.1, see [Motion](#motion)), `MATTE MISSING` instead of a silent
-> pass-through (0.2), and the fp16 model copy for M1-family Macs (0.1.5).
-> See [Status and roadmap](#status-and-roadmap) for what is not built yet.
+>
+> **New in 1.2: run it from the command line.** `ltxag-run` ships inside the plugin bundle and
+> makes the same mattes as the node's Process, without Flame: for render farms, pipeline scripts
+> and automation (see [Command line](#command-line-ltxag-run)). Also new: **Follow Subject** for
+> panning shots, **Range In / Out** to process part of a clip, **Reverse**, and a warning when a
+> chunk comes back empty (see [Frames](#frames) and [ROI](#roi-alpha)). **Show Marker** is now off
+> by default.
+>
+> Earlier: the **Memory** setting for 8 to 32 GB NVIDIA cards (1.1, see [Memory](#memory)),
+> **Input Colour Auto** (1.0), **Frame Hold** for fast motion (0.2.1). See
+> [Status and roadmap](#status-and-roadmap) for what is not built yet.
 
 ## How long does it take?
 
@@ -315,15 +321,100 @@ repo's terms you still need to accept.
    **Cancel** stops the job and frees the GPU.
 5. When the job finishes, the viewer steps one frame and back to refresh, and shows the matte.
 
-While a job runs, the frames show `PROCESSING`. You can keep working in Flame, but avoid other
-GPU-heavy work while processing. One job runs at a time: while one runs, Process on any node
+While a job runs, its frames have no matte yet (with Show Marker on, they say `PROCESSING`).
+Flame cannot keep or write them: a render or Write File started during the job stops with "Plugin
+rendering failed". Start it once the job has finished. You can keep working in Flame, but avoid
+other GPU-heavy work while processing. One job runs at a time: while one runs, Process on any node
 says so and does nothing; press it again when the job has finished or been cancelled.
+
+**Empty chunks.** Sometimes the model finds nothing in a chunk and returns a black matte for all
+of its frames, for example when the subject is small, hidden for a long stretch or leaves the
+frame. The job still finishes, but the Status says `Done: 160 frames, 1 empty chunk` and the
+node's footer names the chunk and its frames, e.g. `Chunk 2 (frames 1037-1160) came back empty:
+try a shorter Chunk Size, a tighter ROI, or Reverse.` Shorter chunks often find the subject;
+**Range In / Out** keeps the ROI tight on part of the shot; **Reverse** starts where the subject
+is clear.
+
+**Panning shots.** When the subject moves across the frame, the ROI box over the whole shot gets
+large and the subject small inside it, and long chunks may come back empty. Turn on **Follow
+Subject** (ROI column): the crop then moves with the alpha matte, so the model always sees the
+subject at the same size. Frames whose alpha is empty are skipped and get a black matte, Chunk Size
+Auto uses 33-frame chunks, and a chunk that still comes back empty is tried once more in two halves;
+the footer says whether that found the subject. Where the subject leaves the frame, the crop stops
+at the edge and the matte usually fades as the subject exits: end **Range Out** before the exit, or
+use **Reverse** so the model starts where the subject is clearest. A subject that is hard to see
+for most of the shot is a weak case for Alpha Gen; a roto tool may do better there.
 
 **Before a job starts**, the plugin checks that the clip fits: GPU memory, and with Balanced or
 Low Memory also the computer's RAM (see [Memory](#memory)). If the GPU may be too small, it asks
 once whether to start anyway; the estimate errs on the safe side, so Yes often works. If the GPU
 really runs out, the job stops with an out-of-memory error and Flame keeps running. If there is
 not enough free RAM, it does not start at all and says what it needs.
+
+## Command line (ltxag-run)
+
+`ltxag-run` makes the same mattes as the node's Process for the same settings, without Flame:
+on a render node, from a pipeline script or under an automation tool. It is not a separate port.
+It is built from the plugin's own planning code and runs the same worker, so chunking, the ROI,
+Follow Subject, Frame Hold, Merge and the memory check behave exactly as in the node.
+
+It ships inside the plugin bundle and uses the runtime and models that Setup installed:
+
+```
+/usr/OFX/Plugins/LTXAlphaGen.ofx.bundle/Contents/Resources/bin/ltxag-run
+```
+
+**Linux only.** The command line is meant for pipeline and render machines, which are mostly
+Linux, so the macOS package does not include it. The code is largely portable, but a Mac version
+needs its own testing (Apple Silicon memory planning, cancelling a running job). It can be added
+if there is enough interest: please say so in an issue.
+
+The machine needs the plugin installed and Setup run once (or the same runtime and model folders
+reachable), but Flame need not run there. Input Colour Auto uses Flame's ACES
+2.0 OCIO config when Flame is installed; elsewhere pass `--ocio-config` (or set `$OCIO`), or use
+`--colour bypass`.
+
+**Licence.** `ltxag-run` checks the same LTX licence acceptance as the plugin: the one stored in
+the `config.conf` you pass with `--config`. A pipeline or render account may use the config of the
+person who ran Setup, so that person's acceptance covers the runs. Accept the terms on behalf of
+the studio that will use the mattes; the studio is responsible for the LTX licence, including
+the revenue threshold above which a paid licence from Lightricks is needed (see
+[Licensing](#licensing)).
+
+**Input.** One `.ltxa` file: a short header (`LTXA`, version 1, width, height, frame count,
+channels), then the frames as float16, rows top-down. Three channels = RGB; four = RGBA, where
+the alpha is the ROI source, like the node's Matte input. The exact layout is in `ltxag-run --help`.
+
+**A run:**
+
+```
+ltxag-run --state-dir /tmp/ltxag-state \
+          --config ~/.config/ltx-alphagen/config.conf \
+          --in shot.ltxa --first 1001 \
+          --out mattes/ --name shot_matte --format exr \
+          --roi alpha --roi-follow
+```
+
+- Settings have the same names and defaults as a new node: `--colour`, `--precision`, `--memory`,
+  `--chunk`, `--merge`, `--hold`, `--reverse`, `--roi alpha|X,Y,W,H|none`, `--roi-margin`,
+  `--roi-follow`, `--black-out`, `--limit`, `--seed`.
+- Output: one file per frame, numbered by plate frame (`--first`), as `exr` (half float, channel
+  `A`), `png16` or `matte` (the cache's own format).
+- `--state-dir` holds the run's logs, staging, temporary cache and its own worker. Nothing is
+  read or written in your home folder, so a pipeline user can run someone else's install. Every
+  path comes from the flags or from `--config` (the plugin's own `config.conf`).
+- Progress goes to stdout as `ltxag ...` lines. The last line is a JSON record of the run:
+  settings, chunks, timings, GPU memory, empty chunks and skipped frames (also written to
+  `--result FILE`).
+- Where the node would ask a Yes/No question (memory tight, a slower mode), the command line
+  refuses instead and says why (exit code 3). It never changes a setting that changes the matte.
+- Exit codes: 0 done, 1 failed, 2 bad input or setup, 3 refused, 4 output exists (use
+  `--overwrite`), 143 cancelled. SIGTERM or Ctrl-C cancels cleanly: the worker stops, the GPU is
+  freed, and no partial output is left behind.
+- `--estimate --width W --height H --frames N` prints the plan and whether it fits, without
+  loading the model. `--dummy` runs a stand-in worker without a GPU, for testing a pipeline.
+
+The full option list is in `ltxag-run --help`.
 
 ## Memory
 
@@ -439,7 +530,7 @@ as not using it. It is not supported, and it has not been measured on a 32 GB ma
 ## Controls
 
 The node has two tabs. The first has six columns: **Alpha Gen**, **GPU Memory**, **Chunking**,
-**Motion**, **ROI (Alpha)** and **Cache**; the **Setup** tab has **Advanced**, **Licence**,
+**Frames**, **ROI (Alpha)** and **Cache**; the **Setup** tab has **Advanced**, **Licence**,
 **Models** and **Support**.
 Settings marked *per user* are shared by all your nodes and projects; the others are saved with
 each node.
@@ -460,13 +551,15 @@ each node.
   Flame delivers, has its own cached mattes. Nodes saved with an older version keep working:
   Bypass stays Bypass, any other colour space becomes Auto (check the clip's tag).
 - **Process**: generate mattes for the whole clip in the background. It always processes the
-  whole clip connected to the node.
+  whole clip connected to the node, or its Range In / Out (see [Frames](#frames)).
 - **Status**: the state of this node's last job (processing, done, failed, cancelled).
-- **Show Marker**: on frames without a matte, the matte output shows faint diagonal stripes with
-  a caption: `NOT PROCESSED`, `PROCESSING`, `FAILED`, `CANCELLED`, `SETUP REQUIRED`,
-  `NOT CONNECTED` or `NOT SUPPORTED`. Off: such frames are plain black. Frames with a matte are
-  not affected. The image output shows the plain source on such frames, except
-  `SETUP REQUIRED`, which shows on the image output as well.
+- **Show Marker** (off by default): on frames without a matte, the matte output shows faint
+  diagonal stripes with a caption: `NOT PROCESSED`, `PROCESSING`, `MATTE MISSING`, `FAILED`,
+  `CANCELLED`, `NOT CONNECTED` or `NOT SUPPORTED`. Off: such frames are plain black and the
+  footer says why. Either way, a frame that is still processing, or whose matte is missing,
+  fails the render, so it is never written or kept as if it were a result. Frames with a matte
+  are not affected. `SETUP REQUIRED` always shows, on both outputs; with the marker on,
+  `MATTE MISSING`, `FAILED` and `CANCELLED` show on the image output too.
 
 ### GPU Memory
 
@@ -500,7 +593,7 @@ each node.
     showing a ghost. It takes a few seconds per seam, small next to the model time. It does not
     fix a switch of the main object (see How it works).
 
-### Motion
+### Frames
 
 - **Frame Hold**: for fast motion. The model packs 8 frames into each of its time steps, so an
   edge that moves a long way within 8 frames can come out soft, lagging or jittery. `2x`, `4x`
@@ -514,6 +607,20 @@ each node.
   motion inside it, so a rough garbage matte around the subject is enough. Changing the setting
   needs a new Process; the mattes of each setting are cached separately. `Off` (default) is
   right for most shots.
+- **Reverse** (off by default): runs the clip backwards through the model, last frame first.
+  Use it when the subject is clearest at the end of the shot, for example when it enters the
+  frame or is hidden at the start: starting where the subject is clear can help the model find it. Each
+  frame still gets its own matte. Changing it needs a new Process (the mattes are cached
+  separately).
+- **Range In** / **Range Out** (0 = the whole clip): process only part of the clip. The numbers
+  count from 1 at the clip's first frame (in a Batch that starts at frame 1, the frame numbers
+  Flame shows). 0 in Range In means from the start, 0 in Range Out to the end. Process then reads
+  and processes only those frames, so the ROI and the motion are measured over the range only,
+  which keeps the crop tight when the subject moves a lot over the whole shot. Frames outside the
+  range get a black matte. If you widen the range later, the new frames have no matte until you
+  press Process again: they are black (with Show Marker on, `NOT PROCESSED`) and their render
+  fails, so a Write File cannot write them. Narrowing the range needs no new Process. The ROI field and the Status
+  show the range of the last Process.
 
 ### ROI (Alpha)
 
@@ -521,10 +628,10 @@ Optional. Put your subject's matte in the **alpha channel of the picture** that 
 node (it does not need to be exact; a loose garbage matte is fine) to tell the model where to look.
 There is no separate input and no switch: if the alpha is fully opaque in every frame, there is
 no ROI and the whole frame is processed. If the alpha is a matte, the plugin takes its bounding
-box over the **whole clip**, adds a margin, and shows the model only that crop. The result is
+box over the **whole clip** (or its Range In / Out), adds a margin, and shows the model only that crop. The result is
 placed back into a black full-size frame, so the output always matches the source. Besides
 steering the model, a small crop needs far less GPU memory and time. The first field of the
-column shows what the last Process did (`Crop 800x1056` or `None (alpha opaque)`).
+column shows what the last Process did (`Crop 800x1056`, `Follow 768x512` or `None (alpha opaque)`).
 
 - **ROI Margin (px)**: pixels of context around the matte's box (default 64, at least 32), so the
   model can find fine edges the matte missed. The crop is also at least 512 pixels per side, and
@@ -533,9 +640,15 @@ column shows what the last Process did (`Crop 800x1056` or `None (alpha opaque)`
   the model sees it. A stronger cue than the crop alone; dilate the matte upstream if it is tight.
 - **Multiply Result by ROI** (off by default): multiply the result by the alpha matte. Applied
   when viewing, so you can toggle it without reprocessing.
+- **Follow Subject** (off by default): instead of one box over the whole clip, a crop that moves
+  with the alpha from frame to frame (smoothly, sized for the frame where the matte is largest).
+  At the image edge it stops, and the subject drifts to the side. Frames with an empty alpha are
+  not processed and get a black matte (the field shows `Follow 768x512, 31 empty`). Chunk Size
+  Auto uses Quarter (33 frames), and an empty chunk is retried once at half length. See "Panning
+  shots" under [Using it](#using-it).
 
-The alpha is read when you press **Process**. If you change the matte, ROI Margin or Black Out
-Outside ROI, press Process again (the marker shows until then). Mattes made with an ROI are cached
+The alpha is read when you press **Process**. If you change the matte, ROI Margin, Black Out
+Outside ROI or Follow Subject, press Process again (the marker shows until then). Mattes made with an ROI are cached
 separately from those without.
 
 ### Cache
@@ -613,13 +726,15 @@ colour conversion (Input Colour Auto); bf16 and fp8; the Memory setting for 8 to
 resident model with Unload GPU; a clip-size-aware memory check; a progress window with time left; automatic viewer refresh; the disk matte cache;
 chunking for long clips with selectable chunk size (including Auto for smaller GPUs) and merge
 mode (Smooth or optical-flow Flow Warp); Frame Hold for fast motion; a region of interest taken
-from the picture's alpha; logging and Collect Logs.
+from the picture's alpha, fixed or following the subject; Range In / Out and Reverse; logging
+and Collect Logs; the `ltxag-run` command line for pipelines (Linux).
 
 ### On the roadmap
 
 - Disk staging for very long clips. The whole clip is staged in `/dev/shm` (about 12.5 MB per HD
   frame), which limits very long or very large clips.
-- Processing only the frames that are not cached yet. Process always processes the whole clip.
+- Processing only the frames that are not cached yet. Process always processes the whole clip
+  (or the whole Range In / Out).
 
 ## Support and logs
 

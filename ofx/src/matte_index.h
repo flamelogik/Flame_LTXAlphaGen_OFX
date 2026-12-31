@@ -36,6 +36,10 @@ struct MatteIndex {
   const float* thumb(int i) const { return thumbs.data() + size_t(i) * kThumbSize; }
 };
 
+// Decision 87 (Follow Subject): the key recorded for a frame whose alpha was empty at Process. It was not
+// processed and renders black; never a cache file (not hex: no matteKey can equal it).
+inline std::string emptyAlphaKey() { return std::string(16, '-'); }
+
 inline std::string indexDir(const std::string& root) { return root + "/index"; }
 inline std::string indexPath(const std::string& root, const std::string& runId) {
   return indexDir(root) + "/" + runId + ".idx";

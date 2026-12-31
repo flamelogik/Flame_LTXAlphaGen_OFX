@@ -5,6 +5,40 @@ the hardware test results are on the [releases page](https://github.com/flamelog
 To upgrade: quit Flame, run `install.sh` from the new package, start Flame. Your models, settings
 and cached mattes are kept unless a release says otherwise.
 
+## 1.2.0 (unreleased)
+
+- **Command line: `ltxag-run`** (Linux), in the bundle at `Contents/Resources/bin/ltxag-run`. It makes
+  the same mattes as Process from a frame file, without Flame: for render nodes, pipeline scripts and
+  automation. Same settings and defaults as a new node, EXR / PNG / matte output, a JSON record per run,
+  clean cancel on SIGTERM, and it refuses instead of asking where the node would ask a question.
+  See "Command line" in the README; `ltxag-run --help` lists every option. Not in the macOS package
+  (the README says why; tell us in an issue if you need it on a Mac).
+- **Follow Subject** (ROI column, issue #11): for subjects that move across the frame. The crop moves
+  with the alpha matte instead of covering it over the whole clip, so the model sees the subject large.
+  Frames with an empty alpha are skipped and get a black matte. In this mode Chunk Size Auto uses
+  33-frame chunks, and a chunk that comes back empty is retried once at half length; the footer says
+  `Chunk 2 (frames 1037-1069) came back empty; retried at half length: found` (or `still empty`).
+  The faint glow the model leaves along the crop's edges is removed. Off by default: existing nodes
+  are unchanged. `ltxag-run --roi-follow` does the same.
+- **Range In** / **Range Out** (Frames column, issue #8): process only part of the clip. Frames are
+  counted from 1 at the clip's first frame; 0 means from the start / to the end, so existing nodes
+  process the whole clip as before. Only the range is read, so the ROI crop and the Auto Frame Hold
+  are measured over it. Frames outside the range get a black matte. Frames that a widened range adds
+  have no matte until the next Process, and their render fails, so a Write File cannot write them.
+- **Reverse** (Frames column, issue #9): runs the clip backwards through the model, last frame first.
+  Use it when the subject is clearest at the end of the shot. Each frame keeps its own matte.
+- **Empty-chunk warning**: when the model returns an all-black matte for a whole chunk (a small,
+  hidden or departing subject), the job still finishes, but the Status says so
+  (`Done: 160 frames, 1 empty chunk`) and the node's footer names the chunk and its frames, with
+  what to try.
+- **Frames still processing fail their render** (issue #7). Flame keeps every finished render, so a
+  `PROCESSING` frame could end up in a Write File started right after a job. Now a render or Write
+  File during a job stops with "Plugin rendering failed"; start it once the job has finished.
+- **Show Marker is off by default.** Frames without a matte are plain black instead of striped with a
+  caption; the footer still says why, and frames with a missing or failed matte still fail the render.
+  `SETUP REQUIRED` always shows. Turn Show Marker on for the captions.
+- The column that held Frame Hold is now called **Frames**.
+
 ## 1.1.1 (2026-12-26)
 
 - Fixes a fresh Linux install, which failed in Setup's Download with "Hash mismatch for
